@@ -1,0 +1,117 @@
+# External gameplay claims. NEVER use as a validated recipe or calibrated tap point.
+# Evidence levels: LOCAL_REPO, GUIDE_2026, COMMUNITY_2025, COMMUNITY_2026, UNVERIFIED.
+schema_version: 1
+event: mobile_legends_undersea_restaurant
+edition: "2026-11"
+researched_at: "2026-11-22"
+runtime_use: research_only
+notice: "External claims are hypotheses until locally confirmed in gameplay replay."
+sources:
+  official_2026: https://t.me/s/Mobilelegendsgameofficial
+  event_tasks_2026: https://manabuy.com/blog/mobile-legends-bang-bang/mlbb-spongebob-event-2026-guide
+  video_guide_2026: https://zolotube.com/watch?v=VwwP-B_ELZ8
+  community_drag_2025: https://www.reddit.com/r/MobileLegendsGame/comments/1p9uuhm/hot_take_this_is_not_a_spongebob_event/
+  community_orders_2025: https://www.reddit.com/r/MobileLegendsGame/comments/1paiyca/this_mini_game_is_testing_my_patience/
+  local_recordings: docs/wiki/03-orders-and-menu.md
+event_information:
+  restaurant_end_server_date: "2026-12-03"
+  event_shop_end_server_date: "2026-12-10"
+  end_dates_evidence: GUIDE_2026
+  food_coins_usage: restaurant_upgrades
+  friendship_coins_usage: event_shop
+  friendship_coins_per_day_from_restaurant:
+    amount: 15
+    evidence: GUIDE_2026
+    local_verified: false
+food_catalog:
+  burger:
+    aliases: [burger]
+    display: Burger
+    reported_base_value: 30
+    reported_station_families: [grill, assembly]
+    evidence: GUIDE_2026
+    validated_recipe: false
+  soda:
+    aliases: [soda, cola, minuman, drink]
+    display: Soda
+    reported_base_value: 5
+    reported_station_families: [dispenser]
+    evidence: GUIDE_2026
+    validated_recipe: false
+  icecream:
+    aliases: [icecream, ice_cream, es_krim, dessert]
+    display: Es Krim
+    reported_base_value: 10
+    reported_station_families: [soft_serve]
+    evidence: GUIDE_2026
+    validated_recipe: false
+  pizza:
+    aliases: [pizza, piza]
+    display: Piza
+    reported_base_value: 45
+    reported_station_families: [oven]
+    evidence: GUIDE_2026
+    validated_recipe: false
+  fries:
+    aliases: [fries, kentang, kentang_goreng, french_fries]
+    display: Kentang Goreng
+    reported_base_value: 15
+    reported_station_families: [fryer]
+    evidence: GUIDE_2026
+    validated_recipe: false
+  chicken:
+    aliases: [chicken, ayam, ayam_goreng, fried_chicken]
+    display: Ayam Goreng
+    reported_base_value: 20
+    reported_station_families: [fryer]
+    evidence: GUIDE_2026
+    validated_recipe: false
+gameplay_claims:
+  drag_to_serve:
+    reported: true
+    evidence: COMMUNITY_2025
+    local_verified: false
+    rule: "Do not implement a blind swipe; first verify gesture and endpoint in a demonstration."
+  multiple_items_per_customer:
+    reported: true
+    evidence: COMMUNITY_2025
+    local_verified: false
+    rule: "Track per-item quantity and remaining, not only a customer.item string."
+  rush_order:
+    bonus_percent_reported: 10
+    evidence: GUIDE_2026
+    local_badge_observed: true
+    reward_math_locally_verified: false
+  station_slot_counts:
+    oven:
+      reported_upgrade_capacity: [1, 2, 3]
+      evidence: GUIDE_2026
+      local_verified: false
+    fryer:
+      reported_baskets: 2
+      evidence: GUIDE_2026
+      local_verified: false
+    grill:
+      reported_positions: 4
+      evidence: GUIDE_2026
+      local_verified: false
+  prepared_stock:
+    recommended: true
+    evidence: GUIDE_2026
+    does_not_burn: UNVERIFIED
+  card_meter:
+    observed_decreasing: true
+    evidence: LOCAL_REPO
+    measured_fill: [0.953, 0.722, 0.491, 0.254]
+    corresponds_to_seconds: UNVERIFIED
+  shortage:
+    observed_message: "Bahan tidak tersedia: Bawang Bombai"
+    evidence: LOCAL_REPO
+    substitution_policy: UNVERIFIED
+nonnegotiable:
+  - "Never promote an example recipe to validated without end-to-end replay."
+  - "Never interpret card meter fractions as literal seconds without calibration."
+  - "Never generate real gesture coordinates from this knowledge file."
+  - "Never spend tickets or buy upgrades without explicit authorization."
+  - "Never count a serve as successful from generic whole-screen pixel diff."
+  - "Never trust a model to choose unsafe or unvalidated actions."
