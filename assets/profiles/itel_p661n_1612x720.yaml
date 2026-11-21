@@ -1,0 +1,50 @@
+# LAYOUT PROFILE — PARTIALLY CALIBRATED FROM REAL FRAMES (itel P661N, 1612x720)
+#
+# Provenance, not guesses:
+#   * base size + coordinates come from untouched `adb exec-out screencap`
+#     frames stored in assets/reference/real_session/ and tests/fixtures/real/
+#   * deadline meter geometry was measured on 4x/14x zooms of frame 006 and
+#     verified to drain monotonically 0.95 -> 0.72 -> 0.49 -> 0.25 across four
+#     consecutive frames (tests/test_real_frames.py)
+#
+# Still MISSING (needs a recorded cooking demo, not guesswork):
+#   * customers / orders / stations ROIs
+#   * station:* templates and their progress bars
+#   * interaction anchors (ingredient shelf, assembly, serve)
+# Until those exist the scheduler refuses to cook (no validated recipes).
+name: itel_p661n_1612x720
+base_width: 1612
+base_height: 720
+orientation: landscape
+notes: "Deadline meter calibrated from real frames. Interaction points still uncalibrated."
+rois:
+  orders:
+    x: 890
+    y: 60
+    w: 370
+    h: 280
+  customers:
+    x: 470
+    y: 80
+    w: 1200
+    h: 260
+  # top-centre countdown banner (clock icon + green/dark bar + digits)
+  timer:
+    x: 615
+    y: 0
+    w: 365
+    h: 70
+anchors:
+  # green deadline meter inside the rightmost order card; the left card's meter
+  # sits at x=921..931, same y range (per-card x differs, y does not)
+  deadline:
+    x: 1162
+    y: 110
+    w: 11
+    h: 169
+  progress:bar_upper:
+    x: 689
+    y: 15
+    w: 251
+    h: 28
+forbidden: []

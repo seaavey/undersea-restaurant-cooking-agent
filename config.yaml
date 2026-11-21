@@ -1,0 +1,87 @@
+# MLBB Undersea Restaurant — cooking agent configuration
+# Every value here is a policy knob. Game-specific coordinates live in
+# assets/profiles/default.yaml and are produced by `python main.py calibrate`.
+
+device:
+  # null = pick the only connected device. Use `adb devices -l` to see serials.
+  serial: null
+  adb_path: adb
+  orientation: portrait
+
+runtime:
+  # Tap the lobby "Mulai" button (templates entry:mulai / button:mulai) before working.
+  entry_gate: true
+  entry_templates: ["entry:mulai", "button:mulai"]
+  entry_threshold: 0.85
+  entry_post_tap_wait: 2.5
+  entry_max_attempts: 2
+  tick_seconds: 0.45          # ~2.2 decisions/s; i5-6200U can afford more if needed
+  session_seconds: 300
+  max_actions_before_resync: 40
+  action_settle_seconds: 0.35
+  detection_timeout_seconds: 3.0
+  frame_diff_threshold: 2.0   # mean abs diff (0-255) that counts as "screen changed"
+  unknown_state_recovery_attempts: 2
+  dry_run: true               # SAFETY: must be false (or `run --live`) to tap
+  dedupe_window_seconds: 0.6
+
+vision:
+  confidence_threshold: 0.78
+  order_confidence_threshold: 0.82
+  template_dir: assets/templates
+  profile_path: assets/profiles/default.yaml
+  match_method: ccoeff_normed
+  multiscale: [0.9, 1.0, 1.1]
+  max_detections_per_template: 6
+  use_grayscale: true
+  temporal_window: 3
+  temporal_min_hits: 2
+
+capture:
+  backend: adb                # adb | scrcpy
+  recording_dir: logs/recordings
+  scrcpy_path: scrcpy
+
+recipes:
+  dir: assets/recipes
+
+scheduling:
+  min_deadline_margin_seconds: 1.2
+  max_parallel_orders: 4
+  stale_customer_seconds: 6.0
+  serve_dedupe_window_seconds: 4.0
+
+jev:
+  enabled: false              # keeps the bot fully deterministic until you opt in
+  provider: opencode          # opencode | codiv (openjev-latest)
+  timeout_seconds: 8.0
+  max_requests_per_minute: 6
+  min_seconds_between_requests: 4.0
+  cache_ttl_seconds: 6.0
+  confidence_floor: 0.6
+  providers:
+    opencode:
+      base_url: https://opencode.ai/inference/systemone/v1/systemone
+      model: jev-1.13-free
+      api_key_env: OPENCODE_API_KEY
+    codiv:
+      base_url: https://api.codiv.ai/v1/systemone
+      model: openjev-latest
+      api_key_env: CODIV_API_KEY
+    codiv-visual:
+      base_url: https://api.codiv.ai/v1/chat/completions
+      model: clef-flash-1.0
+      api_key_env: CODIV_API_KEY
+      visual: true
+
+safety:
+  # Never tap these: the guard refuses any point inside these boxes and any
+  # action whose label contains these words.
+  forbidden_templates: [buy, purchase, topup, diamond, transaction, confirm_payment]
+  max_taps_per_second: 6
+
+logging:
+  dir: logs
+  level: INFO
+  keep_screenshots: 200
+  screenshot_on_error: true

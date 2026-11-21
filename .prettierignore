@@ -1,0 +1,20 @@
+# Never reformat generated data, logs, or the virtualenv.
+venv/
+logs/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# Binary assets
+*.png
+*.jpg
+*.mp4
+*.raw
+
+# Hand-written config the Python loader parses
+config.yaml
+assets/profiles/*.yaml
+assets/recipes/*.yaml
+
+# Python is formatted by black/ruff, not prettier
+*.py

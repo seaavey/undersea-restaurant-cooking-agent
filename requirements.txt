@@ -1,0 +1,11 @@
+# Core runtime
+opencv-python-headless>=4.9,<6
+numpy>=1.26
+PyYAML>=6.0
+
+# Tests only
+pytest>=8.0
+
+# Optional
+#   requests     – not required, the Jev client uses urllib
+# scrcpy + adb are system packages (see README)

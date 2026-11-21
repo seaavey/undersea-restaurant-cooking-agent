@@ -1,0 +1,17 @@
+{
+  "name": "button:mulai",
+  "source_image": "logs/capture/lobby_01.png",
+  "source_box": {
+    "x": 1257,
+    "y": 602,
+    "w": 276,
+    "h": 92
+  },
+  "threshold": 0.85,
+  "scales": [
+    0.95,
+    1.0,
+    1.05
+  ],
+  "max_instances": 1
+}

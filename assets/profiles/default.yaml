@@ -1,0 +1,26 @@
+# PLACEHOLDER LAYOUT — NOT CALIBRATED, NOT USED FOR ACTIONS UNLESS YOU SAVE OVER IT
+#
+# `base_width: 0` marks this as uncalibrated. With no ROIs the detector falls
+# back to the full frame and the scheduler will not act (no validated recipes).
+#
+# Replace it by running, with the restaurant screen visible:
+#
+#     python main.py calibrate
+#
+# ROIs to capture (see core/layout_profile.py: ROI_NAMES):
+#   customers  – strip containing waiting customers
+#   orders     – bubbles above customers (order icons)
+#   stations   – cooking machines
+#   progress   – progress bars / station state cues
+#   assembly   – plate / prep area
+#   timer      – session countdown
+#   inventory  – ingredient shelf
+#   forbidden  – shop / top-up buttons (never tapped)
+name: default
+base_width: 0
+base_height: 0
+orientation: portrait
+notes: "UNCALIBRATED. Run tools/calibrate.py to fill this in from real screenshots."
+rois: {}
+anchors: {}
+forbidden: []

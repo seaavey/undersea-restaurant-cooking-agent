@@ -1,0 +1,31 @@
+# EXAMPLE ONLY — NOT A VERIFIED RECIPE.
+#
+# This file documents the recipe format and the operation set. Its steps are
+# a conceptual sketch, exactly like the burger example in the project brief.
+# `validated: false` means the scheduler will NOT cook with it.
+#
+# To create a real recipe:
+#   1. python main.py record --seconds 120 --manual    (record yourself cooking)
+#   2. python main.py calibrate                        (ROIs + templates)
+#   3. python tools/demonstrate.py <recording> --name burger
+#   4. python tools/validate_recipes.py                (replay + promote to validated)
+name: example_burger
+validated: false
+serves: 1
+duration_hint: 0.0
+notes: "Documentation example, not derived from gameplay. Do not trust."
+steps:
+  - op: move
+    target: shelf          # slide the ingredient carousel
+  - op: select
+    ingredient: example_bun
+  - op: assign_station
+    station: grill         # station ids come from your calibrated station:* templates
+  - op: wait
+    seconds: 0.0           # real value must be measured while recording
+  - op: collect
+    station: grill
+  - op: assemble
+    item: example_burger
+  - op: serve
+    customer: any

@@ -1,0 +1,30 @@
+{
+  "name": "order:fries_row2",
+  "kind": "order_icon",
+  "label": "Kentang Goreng",
+  "aliases": [
+    "fries_row2"
+  ],
+  "source_image": "/home/seaavey/.hermes/images/clip_20261122_000629_3.png",
+  "source_box": {
+    "x": 539,
+    "y": 55,
+    "w": 79,
+    "h": 62
+  },
+  "raw_template": "order_fries_row2_raw.png",
+  "threshold": 0.7,
+  "scales": [
+    0.75,
+    0.9,
+    1.0,
+    1.15,
+    1.3
+  ],
+  "max_instances": 4,
+  "mean_bgr": [
+    139.2,
+    183.8,
+    230.6
+  ]
+}

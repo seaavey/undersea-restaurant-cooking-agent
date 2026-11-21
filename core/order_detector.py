@@ -1,0 +1,479 @@
+"""Customer / order / station detection built on top of VisionEngine.
+
+The detector never decides *what the game means*; it maps templates found in
+the calibrated ROIs into `GameObservation` objects with confidences. Order
+identity comes from templates named `order:<item>` harvested during
+calibration. If no such template exists, the slot is reported as `unknown`
+and the state machine will refuse to act on it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from .card_meter import read_vertical_meter
+from .layout_profile import LayoutProfile
+from .types import Box, Detection, Point
+from .vision_engine import TemporalTracker, VisionEngine
+
+ORDER_PREFIX = "order:"
+STATION_PREFIX = "station:"
+INGREDIENT_PREFIX = "ingredient:"
+PRODUCT_PREFIX = "product:"
+MISC_PREFIX = "misc:"
+
+
+def canonical_item(name: str) -> str:
+    """Map a template suffix to the canonical dish key used by recipes.
+
+    `order:pizza`, `order:piza`, and an alias-tagged `order:fries_row2` (whose
+    sidecar lists `kentang_goreng`) all resolve to one menu key. The alias
+    table lives in each template's sidecar (`aliases`), with a small built-in
+    fallback for the Undersea Restaurant menu.
+    """
+    key = name.strip().lower()
+    for canon, aliases in BUILTIN_ALIASES.items():
+        if key == canon or key in aliases:
+            return canon
+    return key
+
+
+BUILTIN_ALIASES = {
+    "burger": ("burger",),
+    "soda": ("soda", "drink", "cola", "minuman"),
+    "pizza": ("pizza", "piza"),
+    "icecream": ("icecream", "ice_cream", "es_krim", "dessert"),
+    "fries": ("fries", "kentang", "kentang_goreng", "french_fries"),
+    "chicken": ("chicken", "ayam", "ayam_goreng", "fried_chicken"),
+}
+
+
+@dataclass
+class OrderSlot:
+    """A single waiting customer + what they want."""
+
+    id: str
+    order_box: Box
+    tap_point: Point
+    item: str | None
+    quantity: int
+    confidence: float
+    order_confidence: float
+    ingredients: list[str] = field(default_factory=list)
+    served: bool = False
+    first_seen: float = 0.0
+    last_seen: float = 0.0
+    # deadline meter on the card's left edge (0..1 = how much time is left)
+    deadline_fill: float | None = None
+    deadline_confidence: float = 0.0
+
+    @property
+    def reliable(self) -> bool:
+        return self.item is not None and self.order_confidence >= 0.0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "order": self.item,
+            "quantity": self.quantity,
+            "confidence": round(self.order_confidence, 3),
+            "customer_confidence": round(self.confidence, 3),
+            "ingredients": list(self.ingredients),
+            "box": self.order_box.as_dict(),
+            "tap": self.tap_point.as_tuple(),
+            "served": self.served,
+            "deadline_fill": None if self.deadline_fill is None else round(self.deadline_fill, 3),
+        }
+
+
+@dataclass
+class StationSlot:
+    id: str
+    open_point: Point
+    box: Box
+    state: str
+    progress: float
+    progress_confidence: float
+    product: str | None
+    confidence: float
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "state": self.state,
+            "progress": round(self.progress, 3),
+            "progress_confidence": round(self.progress_confidence, 3),
+            "product": self.product,
+            "confidence": round(self.confidence, 3),
+            "tap": self.open_point.as_tuple(),
+        }
+
+
+@dataclass
+class GameObservation:
+    frame_index: int = 0
+    width: int = 0
+    height: int = 0
+    timestamp: float = 0.0
+    customers: list[OrderSlot] = field(default_factory=list)
+    stations: list[StationSlot] = field(default_factory=list)
+    inventory: list[str] = field(default_factory=list)
+    ready_items: list[str] = field(default_factory=list)
+    timer_ratio: float = 0.0
+    timer_confidence: float = 0.0
+    raw_detections: list[Detection] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "frame": self.frame_index,
+            "size": [self.width, self.height],
+            "timestamp": round(self.timestamp, 3),
+            "customers": [c.as_dict() for c in self.customers],
+            "stations": [s.as_dict() for s in self.stations],
+            "inventory": self.inventory,
+            "ready_items": self.ready_items,
+            "timer_ratio": round(self.timer_ratio, 3),
+            "timer_confidence": round(self.timer_confidence, 3),
+            "warnings": self.warnings,
+        }
+
+
+class OrderDetector:
+    def __init__(self, engine: VisionEngine, profile: LayoutProfile,
+                 config: dict[str, Any] | None = None):
+        self.engine = engine
+        self.profile = profile
+        cfg = config or {}
+        self.confidence_threshold = float(cfg.get("confidence_threshold", 0.78))
+        self.order_threshold = float(cfg.get("order_confidence_threshold", 0.82))
+        self.tracker = TemporalTracker(
+            window=int(cfg.get("temporal_window", 3)),
+            min_hits=int(cfg.get("temporal_min_hits", 2)),
+        )
+        self._frame_index = 0
+        self._customer_ids: dict[str, str] = {}
+        self._next_id = 1
+        self._progress_hist: dict[str, list[float]] = {}
+        self.meter_config: dict[str, Any] = {
+            "fill_bgr": cfg.get("deadline_fill_bgr"),
+            "fill_hue": None,
+            "tolerance": cfg.get("deadline_tolerance", 170),
+            "min_saturation": cfg.get("deadline_min_saturation", 100),
+        }
+
+    # -------------------------------------------------------------- helpers
+    def _stable_id(self, box: Box) -> str:
+        """Assign a stable id to a customer card by its approximate position."""
+        key = f"{box.center.x // 24}:{box.center.y // 24}"
+        if key not in self._customer_ids:
+            self._customer_ids[key] = f"customer_{self._next_id}"
+            self._next_id += 1
+        return self._customer_ids[key]
+
+    def _classify(self, detections: list[Detection], prefix: str) -> list[Detection]:
+        return [d for d in detections if d.label.startswith(prefix)]
+
+    def _slot_orders(self, order_box: Box, all_orders: list[Detection],
+                     used: set[int] | None = None) -> tuple[str | None, int, float, list[str], int | None]:
+        """Pick the order icon belonging to this customer card.
+
+        A bubble belongs to the nearest card *above* it; each icon is consumed
+        by exactly one card so two adjacent customers can never share an order.
+        """
+        used = used or set()
+        best: Detection | None = None
+        best_idx: int | None = None
+        best_cost = float("inf")
+        for idx, det in enumerate(all_orders):
+            if det.box is None or idx in used:
+                continue
+            if _contains_center(order_box, det.box) or _iou_simple(order_box, det.box) > 0.15:
+                cost = 0.0 + (1.0 - det.confidence)
+            else:
+                ox, oy = order_box.center.x, order_box.center.y
+                cx, cy = det.box.center.x, det.box.center.y
+                dx = abs(ox - cx)
+                dy = oy - cy  # positive == bubble ABOVE the card
+                if dx > order_box.w * 0.75 or not (0 <= dy <= order_box.h * 4.0):
+                    continue
+                cost = (dx / max(1.0, order_box.w)) + dy / max(1.0, order_box.h)
+            if cost < best_cost:
+                best, best_idx, best_cost = det, idx, cost
+        if best is None:
+            return None, 0, 0.0, [], None
+        item = _strip(best.label, ORDER_PREFIX)
+        qty = int(best.extra.get("quantity", 1))
+        return item, qty, best.confidence, list(best.extra.get("ingredients") or []), best_idx
+
+    # ----------------------------------------------------------------- main
+    def detect(self, frame, img: np.ndarray | None = None) -> GameObservation:
+        """Detect customers/orders/stations from a BGR image (already oriented)."""
+        from .screen_capture import decode_png
+
+        self._frame_index += 1
+        if img is None:
+            img = decode_png(frame.png)
+        h, w = img.shape[:2]
+        obs = GameObservation(
+            frame_index=self._frame_index,
+            width=w,
+            height=h,
+            timestamp=getattr(frame, "timestamp", 0.0),
+        )
+
+        customers_roi = self.profile.scaled_roi("customers", w, h)
+        orders_roi = self.profile.scaled_roi("orders", w, h)
+        stations_roi = self.profile.scaled_roi("stations", w, h)
+        progress_roi = self.profile.scaled_roi("progress", w, h)
+        timer_roi = self.profile.scaled_roi("timer", w, h)
+        inventory_roi = self.profile.scaled_roi("inventory", w, h)
+
+        customer_hits = self.engine.detect_any(img, self._names_with_prefix("customer"), region=customers_roi) \
+            if self._names_with_prefix("customer") else []
+        order_hits = self.engine.detect_any(img, self._names_with_prefix(ORDER_PREFIX), region=orders_roi) \
+            if self._names_with_prefix(ORDER_PREFIX) else []
+        # bubbles can also pop up outside the strip (e.g. stacked on a busy card)
+        order_hits += [d for d in self.engine.detect_any(
+            img, self._names_with_prefix(ORDER_PREFIX), region=customers_roi)
+            if not any(o.box and d.box and _iou_simple(o.box, d.box) > 0.5 for o in order_hits)]
+        station_hits = self.engine.detect_any(img, self._names_with_prefix(STATION_PREFIX), region=stations_roi) \
+            if self._names_with_prefix(STATION_PREFIX) else []
+        inventory_hits = self.engine.detect_any(img, self._names_with_prefix(INGREDIENT_PREFIX), region=inventory_roi) \
+            if self._names_with_prefix(INGREDIENT_PREFIX) else []
+
+        # multiscale hits can fire the same card at several scales: keep best per location.
+        # IoU is a poor duplicate test across scales (a 0.9x hit only overlaps ~0.8 of a
+        # 1.0x hit), so duplicates are measured by centre proximity instead.
+        customer_hits = _dedupe(customer_hits, center_frac=0.45)
+        station_hits = _dedupe(station_hits, center_frac=0.45)
+        order_hits = _dedupe(order_hits, center_frac=0.45)
+        obs.raw_detections = customer_hits + order_hits + station_hits + inventory_hits
+
+        # ---- customers
+        confirmed_customers = _dedupe(self.tracker.update("customers", customer_hits), center_frac=0.45)
+        used_orders: set[int] = set()
+        # left-to-right so icon-to-card assignment is deterministic
+        for det in sorted(confirmed_customers, key=lambda d: (d.box.x if d.box else 0)):
+            if det.box is None or det.confidence < self.confidence_threshold:
+                continue
+            item, qty, order_conf, ingredients, took = self._slot_orders(det.box, order_hits, used_orders)
+            if took is not None:
+                used_orders.add(took)
+            cid = self._stable_id(det.box)
+            slot = OrderSlot(
+                id=cid,
+                order_box=det.box,
+                tap_point=det.point or det.box.center,
+                item=canonical_item(item) if item else None,
+                quantity=qty or 1 if item else 0,
+                confidence=det.confidence,
+                order_confidence=order_conf,
+                ingredients=[canonical_item(i) for i in ingredients],
+            )
+            self._read_deadline(slot, img, w, h)
+            obs.customers.append(slot)
+            if item is None:
+                obs.warnings.append(f"{cid}: order item unknown (no order:* template matched)")
+            elif order_conf < self.order_threshold:
+                obs.warnings.append(f"{cid}: order confidence {order_conf:.2f} below gate")
+
+        # Orders without a customer card (e.g. bubble-only layout) still surface.
+        matched_order_ids = set()
+        for slot in obs.customers:
+            if slot.item:
+                matched_order_ids.add(slot.item)
+        if not obs.customers and order_hits:
+            for det in order_hits:
+                if det.box is None or det.confidence < self.order_threshold:
+                    continue
+                if not det.label.startswith(ORDER_PREFIX):
+                    continue
+                item = _strip(det.label, ORDER_PREFIX)
+                obs.customers.append(OrderSlot(
+                    id=self._stable_id(det.box),
+                    order_box=det.box,
+                    tap_point=det.point or det.box.center,
+                    item=item,
+                    quantity=int(det.extra.get("quantity", 1)),
+                    confidence=det.confidence,
+                    order_confidence=det.confidence,
+                ))
+                obs.warnings.append("no customer:* template; using order bubble as customer anchor")
+
+        # ---- stations
+        for det in station_hits:
+            if det.box is None or det.confidence < self.confidence_threshold:
+                continue
+            name = _strip(det.label, STATION_PREFIX)
+            # progress bar: an explicit `progress:<station>` box wins, otherwise the
+            # bar is assumed to sit inside the station tile
+            bar_box = self.profile.anchors.get(f"progress:{name}")
+            if bar_box is not None:
+                bar_box = self.profile.scaled(bar_box, w, h)
+            reading = self.engine.measure_progress_station(img, det.box, bar_box)
+            product = None
+            for prod in self.engine.detect_any(img, self._names_with_prefix(PRODUCT_PREFIX), region=det.box):
+                if prod.confidence >= self.confidence_threshold:
+                    product = _strip(prod.label, PRODUCT_PREFIX)
+                    break
+            slot = StationSlot(
+                id=name,
+                open_point=det.point or det.box.center,
+                box=det.box,
+                state="unknown",
+                progress=reading.ratio,
+                progress_confidence=reading.confidence,
+                product=product,
+                confidence=det.confidence,
+            )
+            history = self._progress_hist.setdefault(name, [])
+            history.append(reading.ratio)
+            if len(history) > 8:
+                history.pop(0)
+            slot.state = self._station_state(slot, history, reading)
+            obs.stations.append(slot)
+
+        # ---- inventory / ready items
+        obs.inventory = sorted({d.label.split(INGREDIENT_PREFIX, 1)[1] for d in inventory_hits
+                                if d.confidence >= self.confidence_threshold})
+        station_products = {s.product for s in obs.stations if s.product}
+        outside = [d for d in self.engine.detect_any(img, self._names_with_prefix(PRODUCT_PREFIX))
+                   if d.confidence >= self.confidence_threshold
+                   and not any(s.box and d.box and _iou_simple(s.box, d.box) > 0.4 for s in obs.stations)]
+        obs.ready_items = sorted(station_products | {_strip(d.label, PRODUCT_PREFIX) for d in outside})
+
+        # ---- timer (only if a bar ROI exists)
+        if not timer_roi.is_empty() and not self._is_full(timer_roi):
+            reading = self.engine.measure_progress(img, timer_roi)
+            obs.timer_ratio = reading.ratio
+            obs.timer_confidence = reading.confidence
+        return obs
+
+    def _read_deadline(self, slot: OrderSlot, img, width: int, height: int) -> None:
+        """Read the deadline meter on the card's left edge when it is configured.
+
+        The meter box is a profile anchor `deadline:<customer_hint>` or the
+        template override `deadline_box`; without one we leave the field empty
+        rather than guessing a geometry for every possible card layout.
+        """
+        box = None
+        for key in (f"deadline:{slot.id}", "deadline:any", "deadline"):
+            if key in self.profile.anchors:
+                box = self.profile.scaled(self.profile.anchors[key], width, height)
+                break
+        if box is None or img is None:
+            return
+        cfg = self.meter_config
+        reading = read_vertical_meter(img, box, fill_bgr=cfg.get("fill_bgr"),
+                                      fill_hue=cfg.get("fill_hue"),
+                                      tolerance=cfg.get("tolerance", 70),
+                                      min_saturation=cfg.get("min_saturation", 90))
+        if reading.usable:
+            slot.deadline_fill = reading.fill
+            slot.deadline_confidence = reading.confidence
+
+    def reset_stations(self) -> None:
+        """Forget per-station fill history (call after a resync/recovery)."""
+        self._progress_hist.clear()
+
+    # --------------------------------------------------------------- helpers
+    def _names_with_prefix(self, prefix: str) -> list[str]:
+        """Only semantic names of the form `<prefix><something>`.
+
+        Loose file names (e.g. `customer_card`, `button_mulai`) are never treated
+        as semantic labels: a template must be explicitly tagged through its
+        sidecar `.json` name to participate in a detection class.
+        """
+        if not prefix.endswith(":"):
+            if prefix not in {"customer"}:
+                return []
+            return [n for n in self.engine.library.names() if n == "customer"]
+        return [n for n in self.engine.library.names() if n.startswith(prefix) and len(n) > len(prefix)]
+
+    def _station_state(self, slot: StationSlot, history: list[float], reading) -> str:
+        """Station state from the calibrated bar *or* from fill movement between frames.
+
+        A single low-contrast reading is ambiguous (empty vs full), so the
+        reader reports `empty`/`filled` with a confidence and this method defers
+        to the trend across frames when the reading is not trustworthy. Unknown
+        stays unknown — the scheduler will not touch a station it cannot read.
+        """
+        if slot.product:
+            return "ready"
+        if reading.method in {"filled", "empty"}:
+            # explicit binary reading from a calibrated bar
+            if reading.confidence >= 0.7:
+                return "ready" if reading.method == "filled" else "idle"
+            if len(history) >= 3 and max(history) - min(history) < 0.05:
+                return "ready" if history[-1] >= 0.5 else "idle"
+            return "unknown"
+        if reading.method == "flat" and len(history) >= 3 and max(history) - min(history) < 0.05:
+            # a bar that stays uniformly dark and unchanged across frames is empty
+            return "idle"
+        trend = (history[-1] - history[0]) if len(history) >= 2 else 0.0
+        if reading.confidence >= 0.5:
+            if reading.ratio >= 0.97:
+                return "ready"
+            if reading.ratio > 0.03 or len(history) < 3:
+                return "busy"
+            return "idle"
+        if trend >= 0.08:
+            return "ready" if reading.ratio >= 0.95 else "busy"
+        if len(history) >= 4 and trend < 0.02:
+            return "idle"
+        return "unknown"
+
+    def _is_full(self, box: Box) -> bool:
+        return box.x == 0 and box.y == 0 and box.w == 0 and box.h == 0
+
+
+def _dedupe(detections: list[Detection], center_frac: float = 0.45) -> list[Detection]:
+    """Collapse duplicate hits of the same label whose centres nearly coincide.
+
+    `center_frac` is the max centre distance, expressed as a fraction of the
+    smaller box side, for two hits to count as the same object.
+    """
+    kept: list[Detection] = []
+    for det in sorted(detections, key=lambda d: d.confidence, reverse=True):
+        if det.box is None:
+            continue
+        dup = False
+        for k in kept:
+            if k.label != det.label or k.box is None:
+                continue
+            limit = center_frac * min(k.box.w, k.box.h, det.box.w, det.box.h)
+            dx = abs(k.box.center.x - det.box.center.x)
+            dy = abs(k.box.center.y - det.box.center.y)
+            if dx <= limit and dy <= limit:
+                dup = True
+                break
+        if not dup:
+            kept.append(det)
+    return kept
+
+
+def _strip(label: str, prefix: str) -> str:
+    return label[len(prefix):] if label.startswith(prefix) else label
+
+
+def _contains_center(outer: Box, inner: Box) -> bool:
+    c = inner.center
+    return outer.x <= c.x < outer.x2 and outer.y <= c.y < outer.y2
+
+
+def _iou_simple(a: Box, b: Box) -> float:
+    x1 = max(a.x, b.x); y1 = max(a.y, b.y)
+    x2 = min(a.x2, b.x2); y2 = min(a.y2, b.y2)
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    if inter == 0:
+        return 0.0
+    return inter / float(a.area + b.area - inter)
+
+
+def _shrink(box: Box, ratio: float) -> Box:
+    dx = int(box.w * ratio); dy = int(box.h * ratio)
+    return Box(box.x + dx, box.y + dy, max(1, box.w - 2 * dx), max(1, box.h - 2 * dy))

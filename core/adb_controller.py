@@ -1,0 +1,356 @@
+"""ADB transport: device enumeration, screenshot, tap, swipe, retries.
+
+Only uses user-space ADB (no root, no file modification on device, no
+memory injection, no network manipulation). Every mutating call returns an
+ActionReport so the executor can verify the screen actually changed.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Protocol
+
+
+class AdbError(RuntimeError):
+    pass
+
+
+class AdbTimeout(AdbError):
+    pass
+
+
+@dataclass
+class DeviceInfo:
+    serial: str
+    state: str
+    model: str = ""
+    product: str = ""
+    transport_id: str = ""
+    raw: str = ""
+
+    @property
+    def ready(self) -> bool:
+        return self.state == "device"
+
+
+@dataclass
+class ActionResult:
+    ok: bool
+    command: list[str]
+    duration: float
+    stdout: str = ""
+    stderr: str = ""
+    attempts: int = 1
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "command": self.command,
+            "duration": round(self.duration, 3),
+            "attempts": self.attempts,
+            "stdout": self.stdout[:400],
+            "stderr": self.stderr[:400],
+        }
+
+
+class AdbRunner(Protocol):
+    """Anything able to run an adb argv. Lets tests swap in a fake."""
+
+    def run(self, args: list[str], timeout: float = 10.0, binary: bool = False) -> tuple[int, bytes]:
+        ...
+
+
+class SubprocessAdbRunner:
+    def __init__(self, adb_path: str = "adb"):
+        self.adb_path = adb_path or "adb"
+
+    def _binary(self) -> str:
+        resolved = shutil.which(self.adb_path)
+        if not resolved:
+            raise AdbError(f"adb binary not found: {self.adb_path}")
+        return resolved
+
+    def run(self, args: list[str], timeout: float = 10.0, binary: bool = False) -> tuple[int, bytes]:
+        cmd = [self._binary(), *args]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AdbTimeout(f"adb timed out after {timeout}s: {' '.join(cmd)}") from exc
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", "replace").strip()
+            raise AdbError(f"adb failed ({proc.returncode}): {' '.join(cmd)} :: {stderr}")
+        return proc.returncode, proc.stdout
+
+
+def parse_devices(output: str) -> list[DeviceInfo]:
+    devices: list[DeviceInfo] = []
+    lines = output.splitlines()
+    for line in lines[1:]:
+        line = line.strip()
+        if not line or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        model = product = transport = ""
+        for chunk in parts[2:]:
+            if chunk.startswith("model:"):
+                model = chunk.split(":", 1)[1]
+            elif chunk.startswith("product:"):
+                product = chunk.split(":", 1)[1]
+            elif chunk.startswith("transport_id:"):
+                transport = chunk.split(":", 1)[1]
+        devices.append(
+            DeviceInfo(
+                serial=serial,
+                state=state,
+                model=model,
+                product=product,
+                transport_id=transport,
+                raw=line,
+            )
+        )
+    return devices
+
+
+_SCREEN_SIZE_RE = re.compile(r"(?:Override|Physical)\s+size:\s*(\d+)x(\d+)")
+
+
+def parse_wm_size(output: str) -> tuple[int, int] | None:
+    matches = _SCREEN_SIZE_RE.findall(output)
+    if not matches:
+        return None
+    # wm size prints Physical then Override; Override wins when present.
+    w, h = matches[-1]
+    return int(w), int(h)
+
+
+class AdbController:
+    def __init__(
+        self,
+        serial: str | None = None,
+        adb_path: str = "adb",
+        runner: AdbRunner | None = None,
+        retries: int = 2,
+        retry_delay: float = 0.35,
+        timeout: float = 12.0,
+        dry_run: bool = False,
+    ):
+        self.runner = runner or SubprocessAdbRunner(adb_path)
+        self.adb_path = adb_path
+        self.retries = max(0, int(retries))
+        self.retry_delay = retry_delay
+        self.timeout = timeout
+        self.dry_run = dry_run
+        self._serial = serial
+        self._actions: list[ActionResult] = []
+
+    # ---------------------------------------------------------------- device
+    @property
+    def serial(self) -> str:
+        if self._serial:
+            return self._serial
+        devices = [d for d in self.devices() if d.ready]
+        if not devices:
+            raise AdbError("no ADB device in 'device' state; connect phone and enable USB debugging")
+        if len(devices) > 1:
+            raise AdbError(
+                "multiple devices connected, set device.serial: "
+                + ", ".join(d.serial for d in devices)
+            )
+        self._serial = devices[0].serial
+        return self._serial
+
+    def set_serial(self, serial: str | None) -> None:
+        self._serial = serial
+
+    def _args(self, *rest: str) -> list[str]:
+        return ["-s", self.serial, *rest]
+
+    def devices(self) -> list[DeviceInfo]:
+        _, out = self.runner.run(["devices", "-l"], timeout=self.timeout)
+        return parse_devices(out.decode("utf-8", "replace"))
+
+    def wait_for_device(self, timeout: float = 20.0, poll: float = 0.5) -> DeviceInfo:
+        deadline = time.monotonic() + timeout
+        last: list[DeviceInfo] = []
+        while time.monotonic() < deadline:
+            try:
+                last = self.devices()
+            except AdbError:
+                last = []
+            for dev in last:
+                if dev.ready and (self._serial is None or dev.serial == self._serial):
+                    self._serial = dev.serial
+                    return dev
+            time.sleep(poll)
+        raise AdbTimeout(f"device not ready after {timeout}s (seen: {[d.raw for d in last]})")
+
+    def shell(self, *command: str, timeout: float | None = None) -> str:
+        _, out = self._call(self._args("shell", *command), timeout=timeout or self.timeout)
+        return out.decode("utf-8", "replace")
+
+    def screen_size(self) -> tuple[int, int]:
+        out = self.shell("wm", "size")
+        size = parse_wm_size(out)
+        if not size:
+            raise AdbError(f"could not parse 'wm size' output: {out!r}")
+        return size
+
+    def current_activity(self) -> str:
+        out = self.shell("dumpsys", "activity", "activities")
+        for line in out.splitlines():
+            if "mResumedActivity" in line or "topResumedActivity" in line:
+                return line.strip()
+        return ""
+
+    def refresh_rate_hint(self) -> float | None:
+        out = self.shell("dumpsys", "display")
+        m = re.search(r"fps=([\d.]+)", out)
+        return float(m.group(1)) if m else None
+
+    # ------------------------------------------------------------ primitives
+    def _call(self, args: list[str], timeout: float | None = None) -> tuple[int, bytes]:
+        attempts = self.retries + 1
+        last_exc: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                return self.runner.run(args, timeout=timeout or self.timeout)
+            except AdbTimeout:
+                raise
+            except AdbError as exc:
+                last_exc = exc
+                if attempt < attempts:
+                    time.sleep(self.retry_delay * attempt)
+        raise AdbError(str(last_exc))
+
+    def screencap_png(self, timeout: float | None = None) -> bytes:
+        _, out = self._call(self._args("exec-out", "screencap", "-p"), timeout=timeout or self.timeout)
+        if len(out) < 8 or out[:8] != b"\x89PNG\r\n\x1a\n":
+            raise AdbError(f"screencap returned non-PNG payload ({len(out)} bytes)")
+        return out
+
+    def screencap_file(self, path: str, timeout: float | None = None) -> bytes:
+        """Fallback for devices where `exec-out` mangles binary output."""
+        remote = "/sdcard/_cooking_agent_cap.png"
+        self.shell("screencap", "-p", remote, timeout=timeout)
+        _, out = self._call(self._args("exec-out", "cat", remote), timeout=timeout)
+        self.shell("rm", "-f", remote)
+        if len(out) < 8 or out[:8] != b"\x89PNG\r\n\x1a\n":
+            raise AdbError("screencap fallback returned non-PNG payload")
+        return out
+
+    # ---------------------------------------------------------------- actions
+    def tap(self, x: int, y: int, duration_ms: int = 40) -> ActionResult:
+        start = time.monotonic()
+        cmd = self._args("shell", "input", "tap", str(int(x)), str(int(y)))
+        if self.dry_run:
+            result = ActionResult(ok=True, command=cmd, duration=0.0, stdout="dry-run")
+        else:
+            _, out = self._call(cmd)
+            result = ActionResult(ok=True, command=cmd, duration=time.monotonic() - start,
+                                  stdout=out.decode("utf-8", "replace"))
+        self._actions.append(result)
+        return result
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 220) -> ActionResult:
+        start = time.monotonic()
+        cmd = self._args(
+            "shell", "input", "swipe",
+            str(int(x1)), str(int(y1)), str(int(x2)), str(int(y2)), str(int(duration_ms)),
+        )
+        if self.dry_run:
+            result = ActionResult(ok=True, command=cmd, duration=0.0, stdout="dry-run")
+        else:
+            _, out = self._call(cmd)
+            result = ActionResult(ok=True, command=cmd, duration=time.monotonic() - start,
+                                  stdout=out.decode("utf-8", "replace"))
+        self._actions.append(result)
+        return result
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 600) -> ActionResult:
+        return self.swipe(x1, y1, x2, y2, duration_ms)
+
+    def keyevent(self, key: str) -> ActionResult:
+        cmd = self._args("shell", "input", "keyevent", key)
+        start = time.monotonic()
+        if self.dry_run:
+            result = ActionResult(ok=True, command=cmd, duration=0.0, stdout="dry-run")
+        else:
+            _, out = self._call(cmd)
+            result = ActionResult(ok=True, command=cmd, duration=time.monotonic() - start,
+                                  stdout=out.decode("utf-8", "replace"))
+        self._actions.append(result)
+        return result
+
+    # ------------------------------------------------------------------ misc
+    @property
+    def action_history(self) -> list[ActionResult]:
+        return list(self._actions)
+
+    def rotate_to(self, orientation: str) -> None:
+        """Best-effort: disable auto-rotate then set user rotation."""
+        if orientation not in {"portrait", "landscape"}:
+            return
+        rotation = "0" if orientation == "portrait" else "1"
+        try:
+            self.shell("settings", "put", "system", "accelerometer_rotation", "0")
+            self.shell("settings", "put", "system", "user_rotation", rotation)
+        except AdbError:
+            pass
+
+    def push_templates(self, remote_dir: str, local_files: Iterable[str]) -> None:
+        if self.dry_run:
+            return
+        self.shell("mkdir", "-p", remote_dir)
+        for f in local_files:
+            self._call(self._args("push", f, remote_dir))
+
+    def ensure_binary(self) -> None:
+        if shutil.which(self.adb_path) is None and not isinstance(self.runner, FakeRunner):
+            raise AdbError(
+                f"'{self.adb_path}' not on PATH. Arch: sudo pacman -S android-tools"
+            )
+
+    def env_summary(self) -> dict[str, Any]:
+        return {
+            "adb_path": self.adb_path,
+            "serial": self._serial,
+            "dry_run": self.dry_run,
+            "ANDROID_HOME": os.environ.get("ANDROID_HOME", ""),
+        }
+
+
+class FakeRunner:
+    """In-memory ADB used by tests and replay. Never touches a real device."""
+
+    def __init__(self, devices_output: str = "List of devices attached\nemulator-5554\tdevice product:sdk model:Unit serial:0\n",
+                 png: bytes = b"", responses: dict[str, bytes] | None = None):
+        self.devices_output = devices_output
+        self.png = png
+        self.responses = responses or {}
+        self.calls: list[list[str]] = []
+
+    def run(self, args: list[str], timeout: float = 10.0, binary: bool = False) -> tuple[int, bytes]:
+        self.calls.append(list(args))
+        joined = " ".join(args)
+        for needle, payload in self.responses.items():
+            if needle in joined:
+                return 0, payload
+        if "devices" in args:
+            return 0, self.devices_output.encode()
+        if "exec-out" in args and "screencap" in args:
+            return 0, self.png
+        return 0, b""

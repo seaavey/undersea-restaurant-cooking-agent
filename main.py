@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""MLBB Undersea Restaurant — autonomous cooking agent.
+
+    python main.py run                 # real session (asks to confirm unless dry_run)
+    python main.py run --dry-run        # read-only: decides + logs, never taps
+    python main.py run --duration 300
+    python main.py doctor               # environment/ADB/preflight checks
+    python main.py calibrate            # shortcut to tools/calibrate.py
+    python main.py record --seconds 60  # shortcut to tools/record_session.py
+    python main.py replay <recording>   # shortcut to tools/replay_session.py
+
+Interactive controls (GUI window focused, or terminal when --no-preview):
+    p / SPACE  pause      r  resume      s  stop      ESC / e  EMERGENCY STOP
+
+Safety: unless `runtime.dry_run: false` in config.yaml (or --live), the agent
+never sends gestures. It never taps purchase/top-up/confirm buttons, never
+roots the device, never modifies game files, never injects memory, and never
+touches game network traffic.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from core.action_executor import ActionExecutor, SafetyGuard
+from core.adb_controller import AdbController, AdbError
+from core.config import load_config, load_env_file
+from core.cooking_scheduler import Planner, Scheduler
+from core.decision_engine import build_decision_engine
+from core.entry_gate import EntryGate
+from core.jev_client import JevClient, JevConfig
+from core.layout_profile import LayoutProfile
+from core.order_detector import OrderDetector
+from core.presentation import overlay_lines
+from core.recipe_engine import RecipeBook
+from core.recorder import Recorder, prune_recordings
+from core.screen_capture import AdbCapture
+from core.state_machine import CookingAgent, State
+from core.vision_engine import TemplateLibrary, VisionEngine
+
+
+# --------------------------------------------------------------------- logging
+def setup_logging(config) -> tuple[logging.Logger, Path]:
+    log_dir = config.resolve_path(config.get("logging.dir"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    log_path = log_dir / f"session-{stamp}.log"
+    logger = logging.getLogger("cooking")
+    logger.setLevel(getattr(logging, str(config.get("logging.level", "INFO")).upper(), logging.INFO))
+    logger.handlers.clear()
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s | %(message)s", "%H:%M:%S")
+    fh = logging.FileHandler(log_path, encoding="utf-8")
+    fh.setFormatter(fmt)
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    logger.addHandler(fh)
+    logger.addHandler(sh)
+    return logger, log_path
+
+
+class JsonlLog:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self._fh = path.open("a", encoding="utf-8")
+
+    def write(self, kind: str, payload: dict) -> None:
+        self._fh.write(json.dumps({"ts": time.time(), "kind": kind, **payload}, default=str) + "\n")
+        self._fh.flush()
+
+    def close(self) -> None:
+        self._fh.close()
+
+
+# ------------------------------------------------------------------ preflight
+def preflight(config, logger) -> dict:
+    report: dict = {"ok": True, "issues": [], "info": {}}
+    adb_path = config.get("device.adb_path", "adb")
+    try:
+        ctrl = AdbController(serial=config.get("device.serial"), adb_path=adb_path)
+        ctrl.ensure_binary()
+        info = ctrl.wait_for_device(timeout=10)
+        size = ctrl.screen_size()
+        report["info"].update({"serial": info.serial, "model": info.model, "size": size})
+        logger.info("device %s (%s) %sx%s", info.serial, info.model, *size)
+    except Exception as exc:  # noqa: BLE001
+        report["ok"] = False
+        report["issues"].append(f"ADB: {exc}")
+
+    profile_path = config.resolve_path(config.get("vision.profile_path"))
+    if profile_path.exists():
+        profile = LayoutProfile.load(profile_path)
+        report["info"]["profile"] = profile.to_dict()
+        if report["info"].get("size") and profile.base_width and \
+                tuple(report["info"]["size"]) != (profile.base_width, profile.base_height):
+            report["issues"].append(
+                f"profile calibrated at {profile.base_width}x{profile.base_height} but device is "
+                f"{report['info']['size'][0]}x{report['info']['size'][1]} (will scale; recalibrate for accuracy)")
+        if not profile.rois:
+            report["issues"].append("profile has no ROIs")
+    else:
+        report["issues"].append(f"no layout profile at {profile_path}; run: python main.py calibrate")
+
+    template_dir = config.resolve_path(config.get("vision.template_dir"))
+    n_templates = len(list(template_dir.rglob("*.png"))) if template_dir.exists() else 0
+    report["info"]["templates"] = n_templates
+    if n_templates == 0:
+        report["issues"].append("no templates harvested; vision will detect nothing")
+
+    recipes = RecipeBook(config.resolve_path(config.get("recipes.dir"))).load()
+    report["info"]["recipes"] = {name: r.validated for name, r in recipes.recipes.items()}
+    report["info"]["recipe_errors"] = recipes.errors
+    if not recipes.recipes:
+        report["issues"].append("no recipes found")
+    if not recipes.usable():
+        report["issues"].append("no *validated* recipes: scheduler will refuse to cook")
+
+    if not report["ok"]:
+        logger.error("preflight failed: %s", report["issues"])
+    return report
+
+
+# --------------------------------------------------------------------- agent
+class Runner:
+    def __init__(self, config, args, logger, jsonl: JsonlLog):
+        self.config = config
+        self.args = args
+        self.logger = logger
+        self.jsonl = jsonl
+        self.thread: threading.Thread | None = None
+        self.agent: CookingAgent | None = None
+        self.stop_event = threading.Event()
+        self.paused = threading.Event()
+        self.abort = threading.Event()
+        self.error: BaseException | None = None
+        self.recorder: Recorder | None = None
+        self.last_obs = None
+        self.last_frame = None
+
+    # ----------------------------------------------------------- build
+    def build(self) -> CookingAgent:
+        cfg = self.config
+        adb_kwargs = {
+            "serial": cfg.get("device.serial"),
+            "adb_path": cfg.get("device.adb_path", "adb"),
+            "dry_run": bool(cfg.get("runtime.dry_run", True)),
+        }
+        controller = AdbController(**adb_kwargs)
+        try:
+            info = controller.wait_for_device(timeout=8)
+            self.logger.info("ADB device: %s (%s)", info.serial, info.model)
+            self.jsonl.write("device", {"serial": info.serial, "model": info.model,
+                                        "size": list(controller.screen_size())})
+        except AdbError as exc:
+            raise SystemExit(f"ADB not ready: {exc}")
+
+        profile_path = cfg.resolve_path(cfg.get("vision.profile_path"))
+        if profile_path.exists():
+            profile = LayoutProfile.load(profile_path)
+        else:
+            self.logger.warning("no profile at %s — using full-frame ROIs (run: python main.py calibrate)",
+                                profile_path)
+            profile = LayoutProfile()
+
+        library = TemplateLibrary(cfg.resolve_path(cfg.get("vision.template_dir")),
+                                  defaults=cfg.section("vision"))
+        if len(library) == 0:
+            self.logger.warning("no templates; detections will be empty. Harvest them via calibrate.")
+        engine = VisionEngine(library, cfg.section("vision"))
+        detector = OrderDetector(engine, profile, cfg.section("vision"))
+
+        recipes = RecipeBook(cfg.resolve_path(cfg.get("recipes.dir"))).load()
+        for name, err in recipes.errors.items():
+            self.logger.warning("recipe %s invalid: %s", name, err)
+        usable = recipes.usable()
+        self.logger.info("recipes: %d loaded, %d validated → %s", len(recipes),
+                         len(usable), [r.name for r in usable])
+        scheduler = Scheduler(Planner(recipes, cfg.section("scheduling"), require_validated=True))
+
+        capture = AdbCapture(controller=controller)
+        guard = SafetyGuard(profile, cfg.section("safety"),
+                            dry_run=bool(cfg.get("runtime.dry_run", True)))
+        executor = ActionExecutor(controller, capture, profile, guard=guard,
+                                  config=cfg.section("runtime"),
+                                  anchors=self._anchors(profile))
+        executor.tap_log_writer = lambda rec: self.jsonl.write("tap", rec)
+
+        jev_cfg = JevConfig.from_config(cfg.section("jev"))
+        client = None
+        if jev_cfg.enabled:
+            client = JevClient(jev_cfg)
+            key_conf = jev_cfg.provider_conf()
+            if not client._api_key(jev_cfg.provider, key_conf):
+                self.logger.warning("Jev enabled but no API key (env %s); calls will fail and "
+                                    "fall back to the deterministic scheduler",
+                                    key_conf.get("api_key_env"))
+        decision = build_decision_engine(cfg.data, client=client)
+
+        rec_dir = cfg.resolve_path(cfg.get("capture.recording_dir"))
+        if self.args.record:
+            self.recorder = Recorder(rec_dir, config_fingerprint=cfg.fingerprint(),
+                                     device={"serial": info.serial, "model": info.model})
+            self.logger.info("recording frames -> %s", self.recorder.dir)
+
+        entry_gate = None
+        if cfg.get("runtime.entry_gate", True) and len(library):
+            entry_gate = EntryGate(engine, controller, capture,
+                                   config={
+                                       **cfg.section("runtime"),
+                                       "entry_templates": cfg.get("runtime.entry_templates"),
+                                       "entry_threshold": cfg.get("runtime.entry_threshold", 0.85),
+                                       "forbidden_check": lambda x, y, w, h: bool(
+                                           profile.forbidden and profile.is_forbidden(x, y, w, h)),
+                                   },
+                                   logger=lambda k, e: self.logger.info("ENTRY %s", e))
+            self.logger.info("entry gate armed with templates: %s",
+                             cfg.get("runtime.entry_templates"))
+
+        agent = CookingAgent(
+            capture, detector, scheduler, executor, cfg.section("runtime"),
+            logger=self._on_agent_log, decision_engine=decision,
+            preview_writer=self._on_frame, entry_gate=entry_gate,
+        )
+        return agent
+
+    @staticmethod
+    def _anchors(profile: LayoutProfile) -> dict:
+        anchors = {}
+        for name, box in profile.anchors.items():
+            anchors[name] = box.center
+        return anchors
+
+    # ---------------------------------------------------------- callbacks
+    def _on_agent_log(self, kind: str, extra: dict) -> None:
+        if kind == "action":
+            res = extra.get("result", {})
+            act = res.get("action", {})
+            self.logger.info("ACTION %s %s ok=%s %s", act.get("type"), act.get("station") or
+                             act.get("customer") or act.get("item") or "", res.get("ok"),
+                             res.get("error", ""))
+        elif kind == "state":
+            pass
+        elif kind in {"error", "guard"}:
+            self.logger.error("%s: %s", kind, extra)
+        else:
+            self.logger.debug("%s %s", kind, extra)
+        self.jsonl.write(kind, extra)
+
+    def _on_frame(self, frame, obs) -> None:
+        self.last_frame = frame
+        self.last_obs = obs
+        if self.recorder is not None:
+            self.recorder.add_frame(frame, obs.as_dict())
+        self.jsonl.write("observe", obs.as_dict())
+
+    # ------------------------------------------------------------- controls
+    def pause(self) -> None:
+        if self.agent:
+            self.agent.pause()
+            self.paused.set()
+
+    def resume(self) -> None:
+        if self.agent:
+            self.agent.resume()
+            self.paused.clear()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self.agent:
+            self.agent.stop()
+
+    def emergency_stop(self) -> None:
+        self.logger.error("EMERGENCY STOP")
+        self.abort.set()
+        self.stop_event.set()
+        if self.agent:
+            self.agent.emergency_stop()
+
+    # ----------------------------------------------------------------- run
+    def run(self) -> int:
+        self.agent = self.build()
+        agent = self.agent
+        duration = float(self.args.duration or self.config.get("runtime.session_seconds", 300))
+        agent.session_seconds = duration
+        self.logger.info("starting session: dry_run=%s duration=%.0fs tick=%.2fs profile=%s",
+                         self.config.get("runtime.dry_run"), duration, agent.tick,
+                         self.config.get("vision.profile_path"))
+        signal.signal(signal.SIGINT, lambda *_: self.emergency_stop())
+        signal.signal(signal.SIGTERM, lambda *_: self.emergency_stop())
+        if self.args.headless:
+            return self._run_headless(duration)
+        return self._run_with_preview(duration)
+
+    def _run_headless(self, duration: float) -> int:
+        self.agent.start()
+        deadline = time.monotonic() + duration
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
+            if self.abort.is_set():
+                break
+            self.agent.step()
+            time.sleep(max(0.0, self.agent.tick))
+        return self._finish()
+
+    def _run_with_preview(self, duration: float) -> int:
+        import cv2
+
+        win = "MLBB Cooking Agent — live"
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        self.agent.start()
+        deadline = time.monotonic() + duration
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
+            if self.abort.is_set():
+                break
+            self.agent.step()
+            if self.last_frame is not None:
+                img = cv2.imdecode(__import__("numpy").frombuffer(self.last_frame.png, __import__("numpy").uint8),
+                                   cv2.IMREAD_COLOR)
+                if img is not None:
+                    lines = overlay_lines(self.last_obs)
+                    decision = self.agent.decision_engine.last_trace.as_dict() \
+                        if self.agent.decision_engine else None
+                    if decision:
+                        lines.append(f"decide: {decision['source']} "
+                                     f"{(decision.get('jev') or {}).get('choice', '')}")
+                    for i, text in enumerate(lines):
+                        cv2.putText(img, text, (8, 18 + i * 15), cv2.FONT_HERSHEY_SIMPLEX,
+                                    0.42, (0, 255, 200), 1, cv2.LINE_AA)
+                    cv2.imshow(win, img)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("p"), 32):
+                self.pause() if not self.agent._paused else self.resume()
+            elif key == ord("r"):
+                self.resume()
+            elif key == ord("s"):
+                self.stop()
+            elif key in (27, ord("e")):
+                self.emergency_stop()
+            time.sleep(max(0.0, self.agent.tick))
+        cv2.destroyAllWindows()
+        return self._finish()
+
+    def _finish(self) -> int:
+        agent = self.agent
+        assert agent is not None
+        summary = agent.summary()
+        self.jsonl.write("summary", summary)
+        if self.recorder is not None:
+            path = self.recorder.close()
+            self.logger.info("recording saved: %s", path)
+            prune_recordings(self.config.resolve_path(self.config.get("capture.recording_dir")), keep=10)
+        if self.config.get("logging.screenshot_on_error"):
+            err_dir = self.config.resolve_path(self.config.get("logging.dir")) / "errors"
+            err_dir.mkdir(parents=True, exist_ok=True)
+            if agent.metrics["failed_actions"] > 0 and self.last_frame is not None:
+                (err_dir / f"fail-{time.strftime('%H%M%S')}.png").write_bytes(self.last_frame.png)
+        self.logger.info("session end: %s", json.dumps(summary["metrics"]))
+        self.logger.info("states: %s", summary["transitions"][-5:])
+        return 0 if agent.state != State.ERROR else 1
+
+
+# ----------------------------------------------------------------------- CLI
+def cmd_doctor(config, logger) -> int:
+    report = preflight(config, logger)
+    print(json.dumps(report, indent=2, default=str))
+    ok = report["ok"] and not [i for i in report["issues"] if "no *validated*" not in i
+                               and "no recipes" not in i]
+    return 0 if ok else 1
+
+
+def cmd_run(config, args, logger) -> int:
+    dry_run = bool(config.get("runtime.dry_run", True)) and not args.live
+    if not dry_run and not args.yes:
+        print("LIVE MODE: this will send real taps to your phone.")
+        print("Run inside the Undersea Restaurant minigame, phone unlocked, scrcpy open.")
+        if input("type 'yes' to continue: ").strip().lower() != "yes":
+            print("aborted")
+            return 1
+    if dry_run and args.live:
+        config = config.with_overrides({"runtime": {"dry_run": False}})
+    elif dry_run:
+        config = config.with_overrides({"runtime": {"dry_run": True}})
+    jsonl = JsonlLog(config.resolve_path(config.get("logging.dir")) / "events.jsonl")
+    runner = Runner(config, args, logger, jsonl)
+    try:
+        code = runner.run()
+    except SystemExit as exc:
+        print(exc)
+        return 2
+    except KeyboardInterrupt:
+        runner.emergency_stop()
+        print("interrupted — emergency stop")
+        code = 130
+    finally:
+        jsonl.close()
+    return code
+
+
+def cmd_forward(config, args, logger) -> int:
+    import subprocess
+
+    scrcpy = config.get("capture.scrcpy_path", "scrcpy")
+    cmd = [scrcpy]
+    if config.get("device.serial") and config.get("device.serial") != "0":
+        cmd += ["-s", str(config.get("device.serial"))]
+    print("running:", " ".join(cmd))
+    return subprocess.call(cmd)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="MLBB Undersea Restaurant cooking agent")
+    ap.add_argument("--config", default=str(ROOT / "config.yaml"))
+    ap.add_argument("--env", default=str(ROOT / ".env"))
+    sub = ap.add_subparsers(dest="cmd")
+
+    run = sub.add_parser("run", help="run a session")
+    run.add_argument("--duration", type=float, default=None)
+    run.add_argument("--dry-run", action="store_true", help="(default) decide but never tap")
+    run.add_argument("--live", action="store_true", help="send real taps")
+    run.add_argument("--yes", action="store_true", help="skip live-mode confirmation")
+    run.add_argument("--headless", action="store_true", help="no preview window")
+    run.add_argument("--record", action="store_true", help="save frames to a recording folder")
+    run.add_argument("--serial", default=None)
+
+    sub.add_parser("doctor", help="environment + preflight checks")
+    sub.add_parser("calibrate", help="interactive ROI/template calibration")
+    rec = sub.add_parser("record", help="record gameplay frames")
+    rec.add_argument("--seconds", type=float, default=60)
+    rec.add_argument("--fps", type=float, default=2)
+    rep = sub.add_parser("replay", help="replay a recording offline")
+    rep.add_argument("recording")
+    rep.add_argument("--actions", action="store_true")
+    rep.add_argument("--overlay", default=None)
+    sub.add_parser("forward", help="launch scrcpy for the connected device")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    load_env_file(args.env)
+    config_path = Path(args.config)
+    config = load_config(config_path if config_path.exists() else None)
+    if getattr(args, "serial", None):
+        config = config.with_overrides({"device": {"serial": args.serial}})
+    logger, log_path = setup_logging(config)
+    logger.info("config=%s log=%s", config.path or "(defaults)", log_path)
+
+    if args.cmd in (None, "run"):
+        return cmd_run(config, args if args.cmd else build_parser().parse_args(["run"]), logger)
+    if args.cmd == "doctor":
+        return cmd_doctor(config, logger)
+    if args.cmd == "forward":
+        return cmd_forward(config, args, logger)
+    if args.cmd == "calibrate":
+        from tools import calibrate
+
+        return calibrate.main(["--config", str(args.config)])
+    if args.cmd == "record":
+        from tools import record_session
+
+        return record_session.main(["--config", str(args.config), "--seconds", str(args.seconds),
+                                    "--fps", str(args.fps)])
+    if args.cmd == "replay":
+        from tools import replay_session
+
+        extra = ["--config", str(args.config), args.recording]
+        if args.actions:
+            extra.append("--actions")
+        if args.overlay:
+            extra += ["--overlay", args.overlay]
+        return replay_session.main(extra)
+    print("unknown command", args.cmd)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

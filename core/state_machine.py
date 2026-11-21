@@ -1,0 +1,328 @@
+"""State machine that drives capture -> perceive -> decide -> act -> verify.
+
+States
+    INIT -> OBSERVE -> DECIDE -> ACT -> VERIFY -> (OBSERVE | RECOVER | DONE)
+    PAUSED, STOPPED, RECOVER, ERROR are reachable from most states.
+
+Control surface (also used by main.py): start(), pause(), resume(), stop(),
+emergency_stop(). The loop is synchronous and single-threaded so the software
+stays predictable on a 2-core laptop; main.py runs it in a thread.
+"""
+
+from __future__ import annotations
+
+import time
+import traceback
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable
+
+from .action_executor import ActionExecutor, GuardError
+from .cooking_scheduler import Action, Scheduler
+from .order_detector import GameObservation, OrderDetector
+from .timing import Clock
+
+
+class State(str, Enum):
+    INIT = "INIT"
+    OBSERVE = "OBSERVE"
+    DECIDE = "DECIDE"
+    ACT = "ACT"
+    VERIFY = "VERIFY"
+    RECOVER = "RECOVER"
+    PAUSED = "PAUSED"
+    STOPPED = "STOPPED"
+    DONE = "DONE"
+    ERROR = "ERROR"
+
+
+@dataclass
+class StepResult:
+    state: State
+    observation: GameObservation | None
+    action: Action | None
+    execution: Any | None
+    elapsed: float
+    note: str = ""
+
+
+class EmergencyStop(Exception):
+    pass
+
+
+class CookingAgent:
+    def __init__(
+        self,
+        capture,
+        detector: OrderDetector,
+        scheduler: Scheduler,
+        executor: ActionExecutor,
+        config: dict[str, Any] | None = None,
+        logger: Callable[[str, dict[str, Any]], None] | None = None,
+        clock: Clock | None = None,
+        preview_writer: Callable[[Any, GameObservation], None] | None = None,
+        decision_engine=None,
+        entry_gate=None,
+    ):
+        cfg = config or {}
+        self.capture = capture
+        self.detector = detector
+        self.scheduler = scheduler
+        self.executor = executor
+        self.decision_engine = decision_engine
+        self.clock = clock or Clock()
+        self.tick = float(cfg.get("tick_seconds", 0.45))
+        self.session_seconds = float(cfg.get("session_seconds", 300.0))
+        self.max_actions_before_resync = int(cfg.get("max_actions_before_resync", 40))
+        self.unknown_recovery_attempts = int(cfg.get("unknown_state_recovery_attempts", 3))
+        self.dry_run = bool(cfg.get("dry_run", True))
+        self.log = logger or (lambda msg, extra: None)
+        self.preview_writer = preview_writer
+        self.entry_gate = entry_gate
+        self.entry_status = "not_required" if entry_gate is None else "pending"
+
+        self.state = State.INIT
+        self.observation: GameObservation | None = None
+        self.frame = None
+        self.actions_taken = 0
+        self.steps = 0
+        self._paused = False
+        self._stop = False
+        self._paused_at: float | None = None
+        self._resume_offset = 0.0
+        self._started_at: float | None = None
+        self._actions_since_resync = 0
+        self._consecutive_unknown = 0
+        self.transitions: list[tuple[float, State, State, str]] = []
+        self.metrics = {
+            "frames": 0,
+            "actions": 0,
+            "verified": 0,
+            "failed_actions": 0,
+            "served": 0,
+            "recoveries": 0,
+            "jev_calls": 0,
+            "jev_fallbacks": 0,
+            "unknown_frames": 0,
+            "entry": "pending",
+        }
+
+    # ------------------------------------------------------------- controls
+    def start(self) -> None:
+        self._started_at = self.clock.now()
+        self._set(State.OBSERVE, "start")
+
+    def pause(self) -> None:
+        if self.state in {State.STOPPED, State.DONE, State.ERROR}:
+            return
+        self._paused = True
+        self._paused_at = self.clock.now()
+        self._set(State.PAUSED, "user pause")
+
+    def resume(self) -> None:
+        if not self._paused:
+            return
+        if self._paused_at is not None:
+            self._resume_offset += self.clock.now() - self._paused_at
+            self._paused_at = None
+        self._paused = False
+        self._set(State.OBSERVE, "user resume")
+
+    def stop(self) -> None:
+        self._stop = True
+        self._set(State.STOPPED, "user stop")
+
+    def emergency_stop(self) -> None:
+        self._stop = True
+        self._set(State.STOPPED, "EMERGENCY STOP")
+
+    def _set(self, new: State, why: str = "") -> None:
+        if new != self.state:
+            self.transitions.append((self.clock.now(), self.state, new, why))
+            if len(self.transitions) > 200:
+                self.transitions = self.transitions[-100:]
+        self.state = new
+        self.log("state", {"state": new.value, "why": why})
+
+    # ------------------------------------------------------------ one tick
+    def step(self) -> StepResult:
+        t0 = self.clock.now()
+        if self._stop:
+            self._set(State.STOPPED, "loop saw stop flag")
+            return StepResult(self.state, self.observation, None, None, 0.0)
+        if self._paused:
+            return StepResult(State.PAUSED, self.observation, None, None, 0.0)
+        if self._started_at is not None and self.session_remaining() is not None and self.session_remaining() <= 0:
+            self._set(State.DONE, "session time exhausted")
+            return StepResult(self.state, self.observation, None, None, 0.0)
+
+        self.steps += 1
+        try:
+            self._set(State.OBSERVE, "tick")
+            self.frame = self.capture.capture()
+            self.metrics["frames"] += 1
+            self.observation = self.detector.detect(self.frame)
+            if self.preview_writer:
+                self.preview_writer(self.frame, self.observation)
+
+            if self.entry_status == "pending":
+                gate = self.entry_gate.enter(dry_run=self.dry_run)
+                self.entry_status = gate.status
+                self.log("entry_gate", gate.as_dict())
+                if gate.status in {"entered", "already_inside"}:
+                    self.observation = self.detector.detect(self.frame)
+                    return StepResult(self.state, self.observation, None, None,
+                                      self.clock.now() - t0, f"entry gate: {gate.status}")
+                if gate.status == "no_entry_visible":
+                    # nothing to tap: assume we are already inside the minigame
+                    self.entry_status = "already_inside"
+                    self.log("entry_gate", {"note": "no entry button; assuming gameplay"})
+                else:
+                    self._set(State.RECOVER, f"entry gate {gate.status}")
+                    return StepResult(self.state, self.observation, None, None,
+                                      self.clock.now() - t0, f"entry gate {gate.status}")
+
+            unknown = self._is_unknown(self.observation)
+            if unknown:
+                self.metrics["unknown_frames"] += 1
+                self._consecutive_unknown += 1
+                if self._consecutive_unknown >= self.unknown_recovery_attempts:
+                    self._set(State.RECOVER, "unknown game state")
+                    self.metrics["recoveries"] += 1
+                    self._recover()
+                    self._consecutive_unknown = 0
+                    return StepResult(self.state, self.observation, None, None,
+                                      self.clock.now() - t0, "recovered from unknown state")
+            else:
+                self._consecutive_unknown = 0
+
+            self._set(State.DECIDE, "observed")
+            action = self._decide()
+            if action is None:
+                self._set(State.OBSERVE, "no action")
+                return StepResult(self.state, self.observation, None, None, self.clock.now() - t0)
+
+            self._set(State.ACT, action.type)
+            execution = self.executor.execute(action, self.observation.as_dict(), frame=self.frame)
+            self.actions_taken += 1
+            self.metrics["actions"] += 1
+            self._actions_since_resync += 1
+
+            self._set(State.VERIFY, action.type)
+            ok = bool(getattr(execution, "ok", False))
+            self.scheduler.note_result(action, ok, now=self.clock.now())
+            if ok:
+                self.metrics["verified"] += 1
+                if action.type == "SERVE_CUSTOMER":
+                    self.metrics["served"] += 1
+            else:
+                self.metrics["failed_actions"] += 1
+            self.log("action", {"result": execution.as_dict() if hasattr(execution, "as_dict") else str(execution)})
+
+            if self._actions_since_resync >= self.max_actions_before_resync:
+                self._actions_since_resync = 0
+                self.log("resync", {"reason": "action budget reached"})
+
+            self._set(State.OBSERVE, "verified")
+            return StepResult(self.state, self.observation, action, execution,
+                              self.clock.now() - t0)
+        except EmergencyStop:
+            self._set(State.STOPPED, "emergency")
+            raise
+        except StopIteration:
+            self._set(State.DONE, "input exhausted")
+            return StepResult(self.state, self.observation, None, None, self.clock.now() - t0)
+        except GuardError as exc:
+            self.log("guard", {"error": str(exc)})
+            self._set(State.OBSERVE, f"guard: {exc}")
+            return StepResult(self.state, self.observation, None, None, self.clock.now() - t0)
+        except Exception as exc:  # noqa: BLE001
+            self.log("error", {"error": str(exc), "trace": traceback.format_exc()[-1500:]})
+            self._set(State.ERROR, str(exc))
+            return StepResult(self.state, self.observation, None, None, self.clock.now() - t0)
+
+    # --------------------------------------------------------------- helpers
+    def _decide(self) -> Action | None:
+        if self.observation is None:
+            return None
+        deadlines = self._deadline_hints()
+        action = self.scheduler.decide(self.observation, deadlines, self.session_remaining())
+        if self.decision_engine is not None:
+            action = self.decision_engine.arbitrate(self.observation, action,
+                                                    session_remaining=self.session_remaining())
+            if getattr(self.decision_engine, "last_source", "") == "jev":
+                self.metrics["jev_calls"] += 1
+            elif getattr(self.decision_engine, "last_source", "") == "fallback":
+                self.metrics["jev_fallbacks"] += 1
+        if action.type in {"WAIT", "REOBSERVE"}:
+            self.log("decide", {"action": action.as_dict()})
+        return action
+
+    def _deadline_hints(self) -> dict[str, float]:
+        """Urgency score per customer: SMALLER = more urgent.
+
+        Source of truth is the deadline meter on the order card (measured on
+        real frames: it drains monotonically). Customers whose meter could not
+        be read keep the maximum score so they never preempt a measured one;
+        they are not given a made-up deadline.
+        """
+        if self.observation is None:
+            return {}
+        now = self.clock.now()
+        hints: dict[str, float] = {}
+        for c in self.observation.customers:
+            fill = getattr(c, "deadline_fill", None)
+            conf = getattr(c, "deadline_confidence", 0.0)
+            if fill is not None and conf >= 0.5:
+                hints[c.id] = float(fill) * 1000.0   # 0.95 -> 950, 0.10 -> 100
+            else:
+                hints[c.id] = 1e9 - (now - (getattr(c, "first_seen", 0.0) or now))
+        return hints
+
+    def _is_unknown(self, obs: GameObservation | None) -> bool:
+        if obs is None:
+            return True
+        has_customers = len(obs.customers) > 0
+        has_stations = len(obs.stations) > 0
+        return not has_customers and not has_stations
+
+    def _recover(self) -> None:
+        self.log("recover", {"attempt": self.metrics["recoveries"]})
+        self.detector.tracker.reset()
+        time.sleep(min(0.5 * self.metrics["recoveries"], 2.0))
+
+    def session_remaining(self) -> float | None:
+        if self._started_at is None or self.session_seconds <= 0:
+            return None
+        elapsed = self.clock.now() - self._started_at - self._resume_offset
+        if self._paused_at is not None:
+            elapsed -= self.clock.now() - self._paused_at
+        return max(0.0, self.session_seconds - elapsed)
+
+    # ------------------------------------------------------------------ loop
+    def run(self, max_steps: int | None = None, realtime: bool = True) -> list[StepResult]:
+        self.start()
+        results: list[StepResult] = []
+        while self.state not in {State.STOPPED, State.DONE, State.ERROR}:
+            if max_steps is not None and len(results) >= max_steps:
+                break
+            t0 = time.monotonic()
+            results.append(self.step())
+            if self.state in {State.STOPPED, State.DONE, State.ERROR}:
+                break
+            if realtime and not self._paused:
+                spent = time.monotonic() - t0
+                if self.tick > spent:
+                    time.sleep(self.tick - spent)
+        return results
+
+    def summary(self) -> dict[str, Any]:
+        self.metrics["entry"] = self.entry_status
+        return {
+            "state": self.state.value,
+            "steps": self.steps,
+            "metrics": dict(self.metrics),
+            "pending_jobs": self.scheduler.pending_jobs(),
+            "failures": dict(self.scheduler.failures),
+            "transitions": [(round(t, 2), a.value, b.value, why) for t, a, b, why in self.transitions[-12:]],
+        }
