@@ -170,22 +170,37 @@ class CookingAgent:
             if self.preview_writer:
                 self.preview_writer(self.frame, self.observation)
 
+            if self.entry_gate is not None and self.entry_status == "entry_failed":
+                self._set(State.RECOVER, "entry previously failed; gameplay remains blocked")
+                return StepResult(self.state, self.observation, None, None,
+                                  self.clock.now() - t0, "entry failed; no gameplay action")
             if self.entry_status == "pending":
                 gate = self.entry_gate.enter(dry_run=self.dry_run)
-                self.entry_status = gate.status
                 self.log("entry_gate", gate.as_dict())
-                if gate.status in {"entered", "already_inside"}:
+                if gate.status == "entry_confirmed":
+                    self.entry_status = "entry_confirmed"
                     self.observation = self.detector.detect(self.frame)
                     return StepResult(self.state, self.observation, None, None,
-                                      self.clock.now() - t0, f"entry gate: {gate.status}")
+                                      self.clock.now() - t0, "entry confirmed")
                 if gate.status == "no_entry_visible":
-                    # nothing to tap: assume we are already inside the minigame
-                    self.entry_status = "already_inside"
-                    self.log("entry_gate", {"note": "no entry button; assuming gameplay"})
+                    if self._has_positive_gameplay_evidence(self.observation):
+                        self.entry_status = "already_inside"
+                        self.log("entry_gate", {"note": "positive gameplay evidence detected"})
+                    else:
+                        self.entry_status = "pending"
+                        self._set(State.OBSERVE, "entry not visible; gameplay unconfirmed")
+                        return StepResult(self.state, self.observation, None, None,
+                                          self.clock.now() - t0, "entry not confirmed")
                 else:
+                    self.entry_status = "entry_failed"
                     self._set(State.RECOVER, f"entry gate {gate.status}")
                     return StepResult(self.state, self.observation, None, None,
                                       self.clock.now() - t0, f"entry gate {gate.status}")
+            elif self.entry_status == "already_inside" and not self._has_positive_gameplay_evidence(self.observation):
+                self.entry_status = "pending"
+                self._set(State.OBSERVE, "gameplay evidence lost; entry unconfirmed")
+                return StepResult(self.state, self.observation, None, None,
+                                  self.clock.now() - t0, "gameplay no longer confirmed")
 
             unknown = self._is_unknown(self.observation)
             if unknown:
@@ -250,6 +265,13 @@ class CookingAgent:
             self.log("error", {"error": str(exc), "trace": traceback.format_exc()[-1500:]})
             self._set(State.ERROR, str(exc))
             return StepResult(self.state, self.observation, None, None, self.clock.now() - t0)
+
+    @staticmethod
+    def _has_positive_gameplay_evidence(observation: GameObservation | None) -> bool:
+        if observation is None:
+            return False
+        return any(c.confidence >= 0.7 for c in observation.customers) or \
+            any(s.confidence >= 0.7 for s in observation.stations)
 
     # --------------------------------------------------------------- helpers
     def _decide(self) -> Action | None:

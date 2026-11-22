@@ -86,7 +86,7 @@ def test_entry_gate_taps_mulai_and_confirms(tmp_path):
     gate = EntryGate(eng, ctrl, cap, config={"entry_post_tap_wait": 0.0},
                      ticket_reader=lambda: TicketReading(1, 0.9))
     result = gate.enter()
-    assert result.status == "entered"
+    assert result.status == "entry_confirmed"
     assert result.tapped
     assert len(ctrl.taps) == 1
     x, y = ctrl.taps[0]
@@ -101,7 +101,7 @@ def test_entry_gate_dry_run_never_taps(tmp_path):
     gate = EntryGate(eng, ctrl, FakeCapture([lobby]), config={"entry_post_tap_wait": 0.0},
                      ticket_reader=lambda: (_ for _ in ()).throw(AssertionError("dry-run must not read tickets")))
     result = gate.enter(dry_run=True)
-    assert result.status == "entered" and not result.tapped
+    assert result.status == "entry_confirmed" and not result.tapped
     assert ctrl.taps == []
 
 
@@ -111,7 +111,7 @@ def test_entry_gate_refuses_missing_ticket_precheck(tmp_path):
     ctrl = FakeController()
     gate = EntryGate(eng, ctrl, FakeCapture([lobby]), config={"entry_post_tap_wait": 0.0})
     result = gate.enter()
-    assert result.status == "tap_failed"
+    assert result.status == "entry_failed"
     assert "precheck unavailable" in result.detail
     assert ctrl.taps == []
 
@@ -125,7 +125,7 @@ def test_entry_gate_refuses_unknown_or_zero_ticket(tmp_path, reading):
                      config={"entry_post_tap_wait": 0.0},
                      ticket_reader=lambda: reading)
     result = gate.enter()
-    assert result.status == "tap_failed"
+    assert result.status == "entry_failed"
     assert "unknown or zero" in result.detail
     assert ctrl.taps == []
 
@@ -139,7 +139,7 @@ def test_entry_gate_refuses_ticket_read_error(tmp_path):
     gate = EntryGate(eng, ctrl, FakeCapture([lobby]),
                      config={"entry_post_tap_wait": 0.0}, ticket_reader=fail_read)
     result = gate.enter()
-    assert result.status == "tap_failed"
+    assert result.status == "entry_failed"
     assert "ticket precheck failed" in result.detail
     assert ctrl.taps == []
 
@@ -162,7 +162,7 @@ def test_entry_gate_respects_forbidden_region(tmp_path):
                      config={"entry_post_tap_wait": 0.0,
                              "forbidden_check": lambda x, y, w, h: True})
     result = gate.enter()
-    assert result.status == "tap_failed"
+    assert result.status == "entry_failed"
     assert ctrl.taps == []
 
 
