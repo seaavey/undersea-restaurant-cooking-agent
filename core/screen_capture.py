@@ -64,9 +64,29 @@ class AdbCapture:
     name: str = "adb"
     fallback_to_file: bool = True
     clock: Clock | None = None
+    use_raw: bool = False
 
     def capture(self) -> FrameRecord:
         t0 = time.monotonic()
+        if self.use_raw and hasattr(self.controller, "screencap_raw_bgr"):
+            try:
+                import cv2
+
+                bgr = self.controller.screencap_raw_bgr()
+                ok, buf = cv2.imencode(".png", bgr, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+                if ok:
+                    png = buf.tobytes()
+                    h, w = bgr.shape[:2]
+                    return FrameRecord(
+                        png=png,
+                        timestamp=wall(),
+                        width=w,
+                        height=h,
+                        source="adb-raw",
+                        meta={"latency": round(time.monotonic() - t0, 4)},
+                    )
+            except Exception:
+                pass
         try:
             png = self.controller.screencap_png()
             source = "adb"
@@ -154,7 +174,11 @@ def build_capture(config, controller=None) -> CaptureBackend:
         raise ValueError("static backend needs explicit frames; use StaticCapture directly")
     if controller is None:
         raise ValueError("adb capture requires an AdbController")
-    return AdbCapture(controller=controller, fallback_to_file=True)
+    return AdbCapture(
+        controller=controller,
+        fallback_to_file=True,
+        use_raw=bool(config.get("capture.raw_screencap", False)),
+    )
 
 
 def crop_png(png: bytes, box) -> bytes:

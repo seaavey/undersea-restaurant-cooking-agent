@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -242,6 +243,27 @@ class AdbController:
             raise AdbError(f"screencap returned non-PNG payload ({len(out)} bytes)")
         return out
 
+    def screencap_raw_bgr(self, timeout: float | None = None):
+        """Capture an uncompressed RGBA framebuffer via `screencap` and return a BGR ndarray."""
+        import cv2
+        import numpy as np
+
+        _, raw = self._call(self._args("exec-out", "screencap"), timeout=timeout or self.timeout)
+        if len(raw) < 16 or raw[:8] == b"\x89PNG\r\n\x1a\n":
+            raise AdbError(f"screencap raw returned invalid payload ({len(raw)} bytes)")
+        w, h, fmt = struct.unpack("<III", raw[:12])
+        if w <= 0 or h <= 0 or fmt != 1:
+            raise AdbError(f"unsupported raw screencap header: {w}x{h} fmt={fmt}")
+        payload_len = w * h * 4
+        if len(raw) == 16 + payload_len:
+            hdr_len = 16
+        elif len(raw) == 12 + payload_len:
+            hdr_len = 12
+        else:
+            raise AdbError(f"raw screencap size mismatch: got {len(raw)} bytes for {w}x{h}")
+        rgba = np.frombuffer(raw[hdr_len:], dtype=np.uint8).reshape((h, w, 4))
+        return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+
     def screencap_file(self, path: str, timeout: float | None = None) -> bytes:
         """Fallback for devices where `exec-out` mangles binary output."""
         remote = "/sdcard/_cooking_agent_cap.png"
@@ -265,6 +287,51 @@ class AdbController:
         self._actions.append(result)
         return result
 
+    @staticmethod
+    def _tap_script_parts(
+        pts: list[tuple[int, int]],
+        delay_s: float = 0.12,
+        same_point_delay_s: float | None = None,
+    ) -> tuple[list[str], float]:
+        delay = max(0.0, float(delay_s))
+        same_delay = max(delay, float(same_point_delay_s)) if same_point_delay_s is not None else delay
+        parts: list[str] = [f"input tap {pts[0][0]} {pts[0][1]}"]
+        total_sleep = 0.0
+        for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+            is_same = abs(x2 - x1) <= 30 and abs(y2 - y1) <= 30
+            gap = same_delay if (same_point_delay_s is not None and is_same) else delay
+            if gap > 0:
+                parts.append(f"sleep {gap:.3f}")
+                total_sleep += gap
+            parts.append(f"input tap {x2} {y2}")
+        return parts, total_sleep
+
+    def tap_sequence(
+        self,
+        points: Iterable[tuple[int, int]],
+        delay_s: float = 0.12,
+        same_point_delay_s: float | None = None,
+    ) -> ActionResult:
+        """Send multiple sequential taps in a single `adb shell` invocation."""
+        pts = [(int(x), int(y)) for x, y in points]
+        if not pts:
+            raise ValueError("tap_sequence requires at least one point")
+        if len(pts) == 1:
+            return self.tap(pts[0][0], pts[0][1])
+        parts, total_sleep = self._tap_script_parts(pts, delay_s=delay_s, same_point_delay_s=same_point_delay_s)
+        script = "; ".join(parts)
+        start = time.monotonic()
+        cmd = self._args("shell", script)
+        if self.dry_run:
+            result = ActionResult(ok=True, command=cmd, duration=0.0, stdout="dry-run")
+        else:
+            timeout = max(self.timeout, total_sleep + len(pts) * 0.5 + 4.0)
+            _, out = self._call(cmd, timeout=timeout)
+            result = ActionResult(ok=True, command=cmd, duration=time.monotonic() - start,
+                                  stdout=out.decode("utf-8", "replace"))
+        self._actions.append(result)
+        return result
+
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 220) -> ActionResult:
         start = time.monotonic()
         cmd = self._args(
@@ -282,6 +349,47 @@ class AdbController:
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 600) -> ActionResult:
         return self.swipe(x1, y1, x2, y2, duration_ms)
+
+    def drag_and_tap_sequence(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration_ms: int = 280,
+        taps: Iterable[tuple[int, int]] = (),
+        post_drag_delay_s: float = 0.08,
+        delay_s: float = 0.12,
+        same_point_delay_s: float | None = None,
+    ) -> ActionResult:
+        """Drag to serve, then immediately recreate via sequential taps in one `adb shell` call."""
+        pts = [(int(x), int(y)) for x, y in taps]
+        if not pts:
+            return self.drag(x1, y1, x2, y2, duration_ms)
+        parts: list[str] = [
+            f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(duration_ms)}"
+        ]
+        post_delay = max(0.0, float(post_drag_delay_s))
+        total_sleep = post_delay
+        if post_delay > 0:
+            parts.append(f"sleep {post_delay:.3f}")
+        tap_parts, tap_sleep = self._tap_script_parts(
+            pts, delay_s=delay_s, same_point_delay_s=same_point_delay_s
+        )
+        parts.extend(tap_parts)
+        total_sleep += tap_sleep
+        script = "; ".join(parts)
+        start = time.monotonic()
+        cmd = self._args("shell", script)
+        if self.dry_run:
+            result = ActionResult(ok=True, command=cmd, duration=0.0, stdout="dry-run")
+        else:
+            timeout = max(self.timeout, int(duration_ms) / 1000.0 + total_sleep + len(pts) * 0.5 + 4.0)
+            _, out = self._call(cmd, timeout=timeout)
+            result = ActionResult(ok=True, command=cmd, duration=time.monotonic() - start,
+                                  stdout=out.decode("utf-8", "replace"))
+        self._actions.append(result)
+        return result
 
     def keyevent(self, key: str) -> ActionResult:
         cmd = self._args("shell", "input", "keyevent", key)

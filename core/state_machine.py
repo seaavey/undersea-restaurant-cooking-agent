@@ -98,6 +98,9 @@ class CookingAgent:
         self._started_at: float | None = None
         self._actions_since_resync = 0
         self._consecutive_unknown = 0
+        self._prefetched_frame: Any | None = None
+        self._prefetched_observation: GameObservation | None = None
+        self._last_serve_card_gone: bool = False
         self.transitions: list[tuple[float, State, State, str]] = []
         self.metrics = {
             "frames": 0,
@@ -122,6 +125,8 @@ class CookingAgent:
             return
         self._paused = True
         self._paused_at = self.clock.now()
+        self._prefetched_frame = None
+        self._prefetched_observation = None
         self._set(State.PAUSED, "user pause")
 
     def resume(self) -> None:
@@ -164,9 +169,21 @@ class CookingAgent:
         self.steps += 1
         try:
             self._set(State.OBSERVE, "tick")
-            self.frame = self.capture.capture()
-            self.metrics["frames"] += 1
-            self.observation = self.detector.detect(self.frame)
+            if self._prefetched_frame is not None:
+                self.frame = self._prefetched_frame
+                self._prefetched_frame = None
+                self.metrics["frames"] += 1
+                if self._prefetched_observation is not None:
+                    self.observation = self._prefetched_observation
+                    self._prefetched_observation = None
+                else:
+                    self.observation = self.detector.detect(self.frame)
+            else:
+                self.frame = self.capture.capture()
+                self.metrics["frames"] += 1
+                self.observation = self.detector.detect(self.frame)
+            if hasattr(self.scheduler, "state") and hasattr(self.scheduler.state, "prune_customers"):
+                self.scheduler.state.prune_customers({c.id for c in self.observation.customers})
             if self.preview_writer:
                 self.preview_writer(self.frame, self.observation)
 
@@ -230,12 +247,36 @@ class CookingAgent:
 
             self._set(State.VERIFY, action.type)
             ok = bool(getattr(execution, "ok", False))
-            if ok and action.type == "SERVE_CUSTOMER":
-                ok, note = self._confirm_serve(action)
-                if not ok:
-                    execution.ok = False
-                    execution.error = note
+            self._last_serve_card_gone = False
+            serve_unchanged = (
+                action.type == "SERVE_CUSTOMER"
+                and not ok
+                and "target region unchanged" in str(getattr(execution, "error", ""))
+            )
+            if action.type == "SERVE_CUSTOMER" and (ok or serve_unchanged):
+                ok, note = self._confirm_serve(action, execution=execution)
+                if ok:
+                    if hasattr(execution, "ok"):
+                        execution.ok = True
+                    if hasattr(execution, "error"):
+                        execution.error = ""
+                else:
+                    if hasattr(execution, "ok"):
+                        execution.ok = False
+                    if hasattr(execution, "error"):
+                        execution.error = note
             self.scheduler.note_result(action, ok, now=self.clock.now())
+            if ok and action.type == "SERVE_CUSTOMER" and self._last_serve_card_gone and action.customer:
+                st = getattr(self.scheduler, "state", None)
+                if st is not None:
+                    st.served.pop(action.customer, None)
+                    st.delivered.pop(action.customer, None)
+            if action.type in {"WAIT", "REOBSERVE"}:
+                self._prefetched_frame = None
+                self._prefetched_observation = None
+            elif action.type != "SERVE_CUSTOMER" and getattr(execution, "after_frame", None) is not None:
+                self._prefetched_frame = execution.after_frame
+                self._prefetched_observation = None
             if ok:
                 self.metrics["verified"] += 1
                 if action.type == "SERVE_CUSTOMER":
@@ -291,7 +332,7 @@ class CookingAgent:
             self.log("decide", {"action": action.as_dict()})
         return action
 
-    def _confirm_serve(self, action: Action) -> tuple[bool, str]:
+    def _confirm_serve(self, action: Action, execution: Any | None = None) -> tuple[bool, str]:
         """Re-read the frame and require the customer's card to change.
 
         A serve is never accepted because the screen moved: the requested dish
@@ -303,6 +344,31 @@ class CookingAgent:
         before = self.observation
         if before is None:
             return False, "no observation before serve"
+
+        exec_after = getattr(execution, "after_frame", None) if execution is not None else None
+        checked_after_frame = False
+        if exec_after is not None:
+            checked_after_frame = True
+            try:
+                after = self.detector.detect(exec_after)
+            except Exception as exc:  # noqa: BLE001 - unverified is the safe verdict
+                return False, f"serve verification failed: {exc}"
+            deltas = diff_cards(before.customers, after.customers)
+            ok, reason = verify_serve(action.customer or "", action.item, deltas)
+            self.log("serve_verify", {"customer": action.customer, "item": action.item,
+                                      "ok": ok, "reason": reason, "source": "after_frame",
+                                      "deltas": [(d.customer, d.consumed(), d.card_gone) for d in deltas]})
+            if ok:
+                self.observation = after
+                self._prefetched_frame = exec_after
+                self._prefetched_observation = after
+                self._last_serve_card_gone = any(
+                    d.customer == (action.customer or "") and d.card_gone for d in deltas
+                )
+                return ok, reason
+
+        if checked_after_frame:
+            time.sleep(0.20)
         try:
             after_frame = self.capture.capture()
             after = self.detector.detect(after_frame)
@@ -311,10 +377,15 @@ class CookingAgent:
         deltas = diff_cards(before.customers, after.customers)
         ok, reason = verify_serve(action.customer or "", action.item, deltas)
         self.log("serve_verify", {"customer": action.customer, "item": action.item,
-                                  "ok": ok, "reason": reason,
+                                  "ok": ok, "reason": reason, "source": "recapture",
                                   "deltas": [(d.customer, d.consumed(), d.card_gone) for d in deltas]})
         if ok:
             self.observation = after
+            self._prefetched_frame = after_frame
+            self._prefetched_observation = after
+            self._last_serve_card_gone = any(
+                d.customer == (action.customer or "") and d.card_gone for d in deltas
+            )
         return ok, reason
 
     def _apply_shop_constraints(self) -> None:
@@ -370,6 +441,8 @@ class CookingAgent:
 
     def _recover(self) -> None:
         self.log("recover", {"attempt": self.metrics["recoveries"]})
+        self._prefetched_frame = None
+        self._prefetched_observation = None
         self.detector.tracker.reset()
         time.sleep(min(0.5 * self.metrics["recoveries"], 2.0))
 

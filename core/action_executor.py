@@ -12,6 +12,7 @@ Contract
 
 from __future__ import annotations
 
+import inspect
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
@@ -62,6 +63,7 @@ class ExecutionResult:
     point: Point | None = None
     error: str = ""
     attempts: int = 1
+    after_frame: Any | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -134,6 +136,12 @@ class ActionExecutor:
         # so the drag is opt-in and a tap remains the documented fallback.
         self.serve_gesture = str(cfg.get("serve_gesture", "tap")).lower()
         self.drag_duration_ms = int(cfg.get("drag_duration_ms", 600))
+        self.recreate_on_serve = bool(cfg.get("recreate_on_serve", False))
+        self.tap_sequence_delay = max(0.05, float(cfg.get("tap_sequence_delay_seconds", 0.12)))
+        same_raw = cfg.get("tap_sequence_same_point_delay_seconds")
+        self.tap_sequence_same_point_delay: float | None = (
+            max(self.tap_sequence_delay, float(same_raw)) if same_raw is not None else None
+        )
         self.anchors = {k: Point.from_any(v) for k, v in (anchors or {}).items()}
         self.clock = clock
         self._last: tuple[Point, float] | None = None
@@ -173,6 +181,44 @@ class ActionExecutor:
             raise GuardError(f"no ingredient anchor for {action.item!r}")
         raise GuardError(f"cannot resolve point for action {action.type}")
 
+    def resolve_tap_sequence(self, action: Action, obs_view: dict[str, Any] | None = None) -> list[Point]:
+        """Resolve an optional multi-tap burst for station filling/collection."""
+        primary = self.resolve_point(action, obs_view)
+        if action.type in {"COLLECT_READY_ITEM", "START_COOKING"}:
+            param_seq = (action.params or {}).get("tap_sequence")
+            if param_seq:
+                return [Point.from_any(p) for p in param_seq]
+        if action.type in {"COLLECT_READY_ITEM", "START_COOKING"} and action.station:
+            for st in (obs_view or {}).get("stations", []):
+                if st.get("id") == action.station and st.get("tap_sequence"):
+                    return [Point.from_any(p) for p in st["tap_sequence"]]
+        return [primary]
+
+    def _serve_recreate_sequence(self, obs_view: dict[str, Any] | None, item: str | None) -> list[Point]:
+        view = obs_view or {}
+        seqs = view.get("recreate_sequences") or {}
+        if not item or not seqs:
+            return []
+        pts = seqs.get(item)
+        if not pts:
+            from .order_detector import canonical_item
+
+            pts = seqs.get(canonical_item(item))
+        return [Point.from_any(p) for p in pts] if pts else []
+
+    def _same_point_kwargs(self, fn: Any, delay_s: float) -> dict[str, Any]:
+        if self.tap_sequence_same_point_delay is None:
+            return {}
+        try:
+            params = inspect.signature(fn).parameters
+            if "same_point_delay_s" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                return {"same_point_delay_s": max(self.tap_sequence_same_point_delay, delay_s)}
+        except (TypeError, ValueError):
+            pass
+        return {}
+
     # ---------------------------------------------------------------- execute
     def execute(self, action: Action, obs_view: dict[str, Any] | None = None,
                 frame: Any | None = None) -> ExecutionResult:
@@ -186,7 +232,8 @@ class ActionExecutor:
                                    error="action already in flight (double-tap guard)")
         self.guard.check_text(action.item or "", action.customer or "", action.station or "")
         try:
-            point = self.resolve_point(action, obs_view)
+            points = self.resolve_tap_sequence(action, obs_view)
+            point = points[0]
         except GuardError as exc:
             res = ExecutionResult(action=action, ok=False, changed=False,
                                   duration=time.monotonic() - start, error=str(exc))
@@ -201,10 +248,28 @@ class ActionExecutor:
                 width, height = self.controller.screen_size()
             except Exception:
                 width, height = (0, 0)
+        source: Point | None = None
+        recreate_pts: list[Point] = []
+        if action.type == "SERVE_CUSTOMER" and self.serve_gesture == "drag":
+            source = self._serve_source(obs_view, item=action.item)
+            if (
+                source is not None
+                and self.recreate_on_serve
+                and not (action.params or {}).get("skip_recreate")
+            ):
+                recreate_pts = self._serve_recreate_sequence(obs_view, action.item)
         try:
             if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
                 raise GuardError("screen dimensions unavailable; gesture refused")
-            self.guard.check_point(point, width, height)
+            for pt in points:
+                self.guard.check_point(pt, width, height)
+            if source is not None:
+                self.guard.check_point(source, width, height)
+                if any(_segment_intersects_box(source, point, box)
+                       for box in self.profile.scaled_forbidden(width, height)):
+                    raise GuardError("drag path crosses forbidden region")
+                for pt in recreate_pts:
+                    self.guard.check_point(pt, width, height)
         except GuardError as exc:
             res = ExecutionResult(action=action, ok=False, changed=False, point=point,
                                   duration=time.monotonic() - start, error=str(exc))
@@ -223,27 +288,60 @@ class ActionExecutor:
             if frame is None:
                 frame = self.capture.capture()
             self.guard.allow_tap()
-            source = None
-            if action.type == "SERVE_CUSTOMER" and self.serve_gesture == "drag":
-                source = self._serve_source(obs_view)
-                if source is not None:
-                    self.guard.check_point(source, width, height)
-                    # Community evidence says finished food is dragged onto the
-                    # customer; a tap is kept only as the documented fallback.
-                    self.controller.drag(source.x, source.y, point.x, point.y,
-                                         int(self.drag_duration_ms))
-            if source is None:
+            if source is not None and recreate_pts and hasattr(self.controller, "drag_and_tap_sequence"):
+                min_spacing = max(0.05, (1.0 / max(1, self.guard.max_taps_per_second)) - 0.05)
+                delay_s = max(self.tap_sequence_delay, min_spacing)
+                drag_tap_fn = self.controller.drag_and_tap_sequence
+                drag_tap_fn(
+                    source.x, source.y, point.x, point.y,
+                    duration_ms=int(self.drag_duration_ms),
+                    taps=[(p.x, p.y) for p in recreate_pts],
+                    post_drag_delay_s=0.08,
+                    delay_s=delay_s,
+                    **self._same_point_kwargs(drag_tap_fn, delay_s),
+                )
+                gesture = "drag_and_tap_sequence"
+            elif source is not None:
+                self.controller.drag(source.x, source.y, point.x, point.y,
+                                     int(self.drag_duration_ms))
+                gesture = "drag"
+            elif len(points) > 1 and hasattr(self.controller, "tap_sequence"):
+                min_spacing = max(0.05, (1.0 / max(1, self.guard.max_taps_per_second)) - 0.05)
+                delay_s = max(self.tap_sequence_delay, min_spacing)
+                tap_seq_fn = self.controller.tap_sequence
+                tap_seq_fn(
+                    [(p.x, p.y) for p in points],
+                    delay_s=delay_s,
+                    **self._same_point_kwargs(tap_seq_fn, delay_s),
+                )
+                gesture = "tap_sequence"
+            else:
                 self.controller.tap(point.x, point.y)
+                gesture = "tap"
             self._last = (point, time.monotonic())
             if self.tap_log_writer:
-                self.tap_log_writer({"action": action.as_dict(), "point": point.as_tuple(),
-                                     "gesture": "tap" if source is None else "drag"})
-            time.sleep(self.settle)
+                payload: dict[str, Any] = {
+                    "action": action.as_dict(),
+                    "point": point.as_tuple(),
+                    "source": source.as_tuple() if source else None,
+                    "gesture": gesture,
+                }
+                if gesture == "tap_sequence":
+                    payload["tap_sequence"] = [p.as_tuple() for p in points]
+                elif gesture == "drag_and_tap_sequence":
+                    payload["recreate_sequence"] = [p.as_tuple() for p in recreate_pts]
+                self.tap_log_writer(payload)
+            settle = (
+                self.settle
+                if gesture == "drag_and_tap_sequence"
+                else (max(self.settle, 0.25) if action.type == "SERVE_CUSTOMER" else self.settle)
+            )
+            time.sleep(settle)
             after = self.capture.capture()
             ok, changed, note = self._verify(action, obs_view, frame, after)
             res = ExecutionResult(action=action, ok=ok, changed=changed, point=point,
                                   duration=time.monotonic() - start,
-                                  error="" if ok else note)
+                                  error="" if ok else note, after_frame=after)
             self.log.append(res)
             return res
         except Exception as exc:  # noqa: BLE001 - surface as failed action
@@ -257,9 +355,20 @@ class ActionExecutor:
                 self.log = self.log[-250:]
 
     # ------------------------------------------------------------- verify
-    def _serve_source(self, obs_view: dict[str, Any] | None) -> Point | None:
-        """Where the finished dish is drawn: a `product:<item>` blob on screen."""
+    def _serve_source(self, obs_view: dict[str, Any] | None, item: str | None = None) -> Point | None:
+        """Where the finished dish is drawn: per-item calibrated ready slot or anchor."""
         view = obs_view or {}
+        ready_sources = view.get("ready_sources") or {}
+        if item and ready_sources:
+            pts = ready_sources.get(item)
+            if not pts:
+                from .order_detector import canonical_item
+
+                pts = ready_sources.get(canonical_item(item))
+            if pts:
+                return Point.from_any(pts[0])
+        if item and f"serve_source:{item}" in self.anchors:
+            return self.anchors[f"serve_source:{item}"]
         for key in ("serve_source", "plate", "assembly", "assembly_drop"):
             if key in self.anchors:
                 return self.anchors[key]
@@ -284,10 +393,21 @@ class ActionExecutor:
 
     def _action_region(self, action: Action, obs_view: dict[str, Any] | None) -> Box | None:
         view = obs_view or {}
-        if action.type in {"START_COOKING", "COLLECT_READY_ITEM"} and action.station:
-            for station in view.get("stations", []):
-                if station.get("id") == action.station and station.get("box"):
-                    return Box.from_any(station["box"])
+        if action.type in {"START_COOKING", "COLLECT_READY_ITEM"}:
+            station_ids = (action.params or {}).get("stations")
+            if station_ids:
+                wanted = set(station_ids)
+                boxes = [
+                    Box.from_any(station["box"])
+                    for station in view.get("stations", [])
+                    if station.get("id") in wanted and station.get("box")
+                ]
+                if boxes:
+                    return Box.bounding(boxes)
+            if action.station:
+                for station in view.get("stations", []):
+                    if station.get("id") == action.station and station.get("box"):
+                        return Box.from_any(station["box"])
             return None
         if action.type == "SERVE_CUSTOMER" and action.customer:
             for customer in view.get("customers", []):

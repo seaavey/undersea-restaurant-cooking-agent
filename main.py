@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import signal
 import sys
 import threading
@@ -39,6 +40,7 @@ from core.cooking_scheduler import Planner, Scheduler
 from core.decision_engine import build_decision_engine
 from core.entry_gate import EntryGate
 from core.jev_client import JevClient, JevConfig
+from core.kitchen_detector import KitchenDetector
 from core.layout_profile import LayoutProfile
 from core.order_detector import OrderDetector
 from core.presentation import overlay_lines
@@ -84,6 +86,18 @@ class JsonlLog:
         self._fh.close()
 
 
+def _build_kitchen_detector(config, logger) -> KitchenDetector | None:
+    if not config.get("vision.kitchen_detector", False):
+        return None
+    raw = config.get("vision.kitchen_baseline_path", "assets/reference/real_session/frame_kitchen_empty.png")
+    path = config.resolve_path(raw)
+    if path.exists():
+        logger.info("kitchen detector: baseline %s", path)
+        return KitchenDetector(path)
+    logger.warning("kitchen detector enabled but baseline missing: %s", path)
+    return None
+
+
 # ------------------------------------------------------------------ preflight
 def preflight(config, logger) -> dict:
     report: dict = {"ok": True, "issues": [], "info": {}}
@@ -126,6 +140,16 @@ def preflight(config, logger) -> dict:
         report["issues"].append("no recipes found")
     if not recipes.usable():
         report["issues"].append("no *validated* recipes: scheduler will refuse to cook")
+
+    jev_cfg = JevConfig.from_config(config.section("jev"))
+    codiv_conf = jev_cfg.provider_conf(jev_cfg.provider)
+    codiv_env = str(codiv_conf.get("api_key_env") or "CODIV_API_KEY")
+    report["info"]["jev"] = {
+        "enabled": jev_cfg.enabled,
+        "provider": jev_cfg.provider,
+        "visual_provider": jev_cfg.visual_provider,
+        "codiv_key_present": bool(os.environ.get(codiv_env)),
+    }
 
     if not report["ok"]:
         logger.error("preflight failed: %s", report["issues"])
@@ -179,7 +203,9 @@ class Runner:
         if len(library) == 0:
             self.logger.warning("no templates; detections will be empty. Harvest them via calibrate.")
         engine = VisionEngine(library, cfg.section("vision"))
-        detector = OrderDetector(engine, profile, cfg.section("vision"))
+        kitchen_detector = _build_kitchen_detector(cfg, self.logger)
+        detector = OrderDetector(engine, profile, cfg.section("vision"),
+                                 kitchen_detector=kitchen_detector)
 
         recipes = RecipeBook(cfg.resolve_path(cfg.get("recipes.dir"))).load()
         for name, err in recipes.errors.items():
@@ -189,7 +215,7 @@ class Runner:
                          len(usable), [r.name for r in usable])
         scheduler = Scheduler(Planner(recipes, cfg.section("scheduling"), require_validated=True))
 
-        capture = AdbCapture(controller=controller)
+        capture = AdbCapture(controller=controller, use_raw=bool(cfg.get("capture.raw_screencap", False)))
         guard = SafetyGuard(profile, cfg.section("safety"),
                             dry_run=bool(cfg.get("runtime.dry_run", True)))
         executor = ActionExecutor(controller, capture, profile, guard=guard,
@@ -206,7 +232,7 @@ class Runner:
                 self.logger.warning("Jev enabled but no API key (env %s); calls will fail and "
                                     "fall back to the deterministic scheduler",
                                     key_conf.get("api_key_env"))
-        decision = build_decision_engine(cfg.data, client=client)
+        decision = build_decision_engine(cfg.data, client=client, recipes=recipes)
 
         shop_state = None
         shop_path = cfg.resolve_path(cfg.get("shop.state_path", "logs/shop_state.json"))
@@ -417,6 +443,260 @@ def cmd_run(config, args, logger) -> int:
     return code
 
 
+def cmd_navigate(config, args, logger) -> int:
+    """Drive MLBB to the Undersea entry screen from real screenshots."""
+    from core.game_navigator import build_navigator
+    from core.vision_engine import TemplateLibrary, VisionEngine
+
+    dry_run = bool(config.get("runtime.dry_run", True)) and not args.live
+    if not dry_run and not args.yes:
+        print("LIVE NAVIGATION: this will send real taps to your phone.")
+        print("It navigates the MLBB lobby and the Event page only.")
+        print("It does NOT tap 'Mulai' / start a round unless --tap-mulai is also given.")
+        if input("type 'yes' to continue: ").strip().lower() != "yes":
+            print("aborted")
+            return 1
+
+    controller = AdbController(serial=config.get("device.serial"),
+                               adb_path=config.get("device.adb_path", "adb"),
+                               dry_run=dry_run)
+    info = controller.wait_for_device(timeout=10)
+    logger.info("ADB device: %s (%s)", info.serial, info.model)
+    capture = AdbCapture(controller=controller, use_raw=bool(config.get("capture.raw_screencap", False)))
+    library = TemplateLibrary(config.resolve_path(config.get("vision.template_dir")),
+                              defaults=config.section("vision"))
+    engine = VisionEngine(library, config.section("vision"))
+
+    nav_cfg = dict(config.section("navigator"))
+    nav_cfg["dry_run"] = dry_run
+    nav_cfg["allow_ticket_spend"] = bool(args.tap_mulai)
+
+    jev_cfg = JevConfig.from_config(config.section("jev"))
+    visual_advisor = None
+    if jev_cfg.enabled and not getattr(args, "no_jev", False):
+        visual_advisor = JevClient(jev_cfg)
+
+    from core.ticket_guard import TicketGuard
+    ticket_guard = TicketGuard(adb=controller)
+    nav = build_navigator(config, controller, capture, engine, logger=logger,
+                          dry_run=dry_run, visual_advisor=visual_advisor,
+                          ticket_reader=ticket_guard.read_ticket)
+    nav.allow_ticket_spend = bool(args.tap_mulai)
+    if args.max_steps:
+        nav.max_steps = args.max_steps
+
+    # Report the ticket count we can actually read *before* touching anything.
+    try:
+        reading = ticket_guard.read_ticket()
+        logger.info("ticket before: known=%s count=%s conf=%.3f source=%s",
+                    reading.known, reading.count, reading.confidence, reading.source)
+    except Exception as exc:  # noqa: BLE001 - observation only
+        logger.warning("ticket read before failed: %s", exc)
+
+    try:
+        result = nav.run()
+    except KeyboardInterrupt:
+        nav.emergency_stop()
+        print("interrupted — emergency stop")
+        return 130
+
+    report = result.as_dict()
+    report["device"] = {"serial": info.serial, "model": info.model}
+    print(json.dumps(report, indent=2, default=str))
+    log_dir = config.resolve_path(config.get("logging.dir"))
+    (log_dir / "navigator_report.json").write_text(json.dumps(report, indent=2, default=str),
+                                                   encoding="utf-8")
+    logger.info("navigator: status=%s final=%s", result.status, result.final_state)
+    return 0 if result.status in {"entry_ready", "reached"} else 1
+
+
+def cmd_jev_check(config, args, logger) -> int:
+    """Check Codiv Jev configuration and optional live connectivity (zero secrets printed)."""
+    jev_cfg = JevConfig.from_config(config.section("jev"))
+    providers = [args.provider] if getattr(args, "provider", None) else ["codiv", "codiv-visual"]
+    results = []
+    for prov in providers:
+        # Fresh client per provider so consecutive pings never hit shared rate cooldown.
+        client = JevClient(jev_cfg)
+        results.append(client.healthcheck(provider=prov, ping=bool(args.ping)))
+    report = {
+        "enabled": jev_cfg.enabled,
+        "default_provider": jev_cfg.provider,
+        "visual_provider": jev_cfg.visual_provider,
+        "providers": results,
+    }
+    print(json.dumps(report, indent=2, default=str))
+    all_keys = all(bool(r.get("api_key_present")) for r in results)
+    if args.ping:
+        all_pings = all(bool((r.get("ping") or {}).get("ok")) for r in results)
+        return 0 if (all_keys and all_pings) else 1
+    return 0 if all_keys else 1
+
+
+def cmd_play(config, args, logger) -> int:
+    """Orchestrate navigation -> ticket check -> round -> Tagihan confirm -> repeat."""
+    from core.game_navigator import build_navigator
+    from core.screen_capture import decode_png
+    from core.session_orchestrator import SessionOrchestrator
+
+    dry_run = bool(getattr(args, "dry_run", False)) or (
+        bool(config.get("runtime.dry_run", True)) and not bool(args.live)
+    )
+    if not dry_run and not args.yes:
+        print("LIVE PLAY: this will navigate, check HUD tickets, and play rounds on your phone.")
+        if input("type 'yes' to continue: ").strip().lower() != "yes":
+            print("aborted")
+            return 1
+    if not dry_run:
+        config = config.with_overrides({"runtime": {"dry_run": False}})
+    else:
+        config = config.with_overrides({"runtime": {"dry_run": True}})
+
+    controller = AdbController(serial=config.get("device.serial"),
+                               adb_path=config.get("device.adb_path", "adb"),
+                               dry_run=dry_run)
+    try:
+        info = controller.wait_for_device(timeout=10)
+    except AdbError as exc:
+        print(f"ADB not ready: {exc}")
+        return 2
+    logger.info("ADB device: %s (%s)", info.serial, info.model)
+
+    profile_path = config.resolve_path(config.get("vision.profile_path"))
+    profile = LayoutProfile.load(profile_path) if profile_path.exists() else LayoutProfile()
+    library = TemplateLibrary(config.resolve_path(config.get("vision.template_dir")),
+                              defaults=config.section("vision"))
+    engine = VisionEngine(library, config.section("vision"))
+    kitchen_detector = _build_kitchen_detector(config, logger)
+    detector = OrderDetector(engine, profile, config.section("vision"),
+                             kitchen_detector=kitchen_detector)
+
+    log_dir = config.resolve_path(config.get("logging.dir"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    round_jsonl = JsonlLog(log_dir / "play_round_events.jsonl")
+
+    recipes = RecipeBook(config.resolve_path(config.get("recipes.dir"))).load()
+    usable = recipes.usable()
+    capture = AdbCapture(controller=controller, use_raw=bool(config.get("capture.raw_screencap", False)))
+    guard = SafetyGuard(profile, config.section("safety"), dry_run=dry_run)
+    executor = ActionExecutor(controller, capture, profile, guard=guard,
+                              config=config.section("runtime"),
+                              anchors=Runner._anchors(profile))
+    executor.tap_log_writer = lambda rec: round_jsonl.write("tap", rec)
+
+    shop_state = None
+    if config.get("shop.enabled", True):
+        shop_state = ShopState.load(config.resolve_path(config.get("shop.state_path", "logs/shop_state.json")))
+
+    jev_cfg = JevConfig.from_config(config.section("jev"))
+    use_jev = jev_cfg.enabled and not getattr(args, "no_jev", False)
+    jev_client = JevClient(jev_cfg) if use_jev else None
+    if use_jev:
+        decision = build_decision_engine(config.data, client=jev_client, recipes=recipes)
+    else:
+        decision = build_decision_engine(
+            {**config.data, "jev": {**config.section("jev"), "enabled": False}},
+            recipes=recipes,
+        )
+
+    ticket_guard = TicketGuard(adb=controller)
+    nav = build_navigator(config, controller, capture, engine, logger=logger,
+                          dry_run=dry_run, visual_advisor=jev_client,
+                          ticket_reader=ticket_guard.read_ticket)
+
+    orch_box: list[SessionOrchestrator] = []
+
+    def _on_round_log(kind: str, extra: dict) -> None:
+        round_jsonl.write(kind, extra)
+        if kind == "action":
+            res = extra.get("result", {})
+            act = res.get("action", {})
+            logger.info("ROUND ACTION %s item=%s target=%s ok=%s %s",
+                        act.get("type"), act.get("item"),
+                        act.get("customer") or act.get("station") or "",
+                        res.get("ok"), res.get("error", ""))
+        elif kind in {"serve_verify", "guard", "error", "recover"}:
+            logger.info("ROUND %s %s", kind.upper(), extra)
+        else:
+            logger.debug("ROUND %s %s", kind, extra)
+
+    def round_runner() -> dict:
+        detector._customer_ids.clear()
+        detector.reset_stations()
+        detector.tracker.reset()
+        round_scheduler = Scheduler(Planner(recipes, config.section("scheduling"), require_validated=True))
+        round_dur = float(getattr(args, "round_seconds", None) or 180.0)
+        agent_cfg = dict(config.section("runtime"))
+        agent_cfg["dry_run"] = dry_run
+        agent = CookingAgent(
+            capture, detector, round_scheduler, executor, agent_cfg,
+            logger=_on_round_log,
+            decision_engine=decision, entry_gate=None, shop_state=shop_state,
+        )
+        agent.session_seconds = round_dur
+        agent.start()
+        deadline = time.monotonic() + round_dur
+        while (not (orch_box and orch_box[0]._stop)
+               and agent.state not in {State.STOPPED, State.DONE, State.ERROR}
+               and time.monotonic() < deadline):
+            agent.step()
+            if decision is not None and decision.last_source in {"jev", "fallback"}:
+                trace = decision.last_trace.as_dict()
+                round_jsonl.write("jev", trace)
+                logger.info("ROUND JEV %s (%s) reason=%s",
+                            trace.get("source"), trace.get("ambiguity"),
+                            trace.get("fallback_reason") or (trace.get("jev") or {}).get("choice"))
+            if agent.frame is not None:
+                try:
+                    img = decode_png(agent.frame.png)
+                    if nav._read_signal(img, "nav:round_confirm").passed:
+                        end_shot = log_dir / "capture" / "play_round_end.png"
+                        end_shot.parent.mkdir(parents=True, exist_ok=True)
+                        end_shot.write_bytes(agent.frame.png)
+                        round_jsonl.write("round_end_saved", {"path": str(end_shot)})
+                        agent.stop()
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+            time.sleep(max(0.0, agent.tick))
+        summary = agent.summary()
+        round_jsonl.write("round_summary", summary)
+        return summary
+
+    orch = SessionOrchestrator(
+        nav,
+        ticket_reader=ticket_guard.read_ticket,
+        round_runner=round_runner,
+        validated_recipe_count=len(usable),
+        dry_run=dry_run,
+        max_rounds=int(getattr(args, "max_rounds", 1) or 1),
+        until_empty=bool(getattr(args, "until_empty", False)),
+        jev_enabled=use_jev,
+        jev_provider=jev_cfg.provider if use_jev else "",
+        logger=logger,
+    )
+    orch_box.append(orch)
+    signal.signal(signal.SIGINT, lambda *_: orch.emergency_stop())
+    signal.signal(signal.SIGTERM, lambda *_: orch.emergency_stop())
+
+    try:
+        res = orch.run()
+    except KeyboardInterrupt:
+        orch.emergency_stop()
+        print("interrupted — emergency stop")
+        return 130
+    finally:
+        round_jsonl.close()
+
+    report = res.as_dict()
+    report["device"] = {"serial": info.serial, "model": info.model}
+    (log_dir / "play_report.json").write_text(json.dumps(report, indent=2, default=str),
+                                              encoding="utf-8")
+    print(json.dumps(report, indent=2, default=str))
+    logger.info("play: status=%s rounds=%d", res.status, res.rounds_played)
+    return 0 if res.status in {"dry_run", "completed_no_tickets", "completed_max_rounds", "no_tickets"} else 1
+
+
 def cmd_forward(config, args, logger) -> int:
     import subprocess
 
@@ -444,6 +724,30 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--serial", default=None)
 
     sub.add_parser("doctor", help="environment + preflight checks")
+    nav = sub.add_parser("navigate", help="drive MLBB to the Undersea entry screen")
+    nav.add_argument("--dry-run", action="store_true", help="(default) decide but never tap")
+    nav.add_argument("--live", action="store_true", help="send real navigation taps")
+    nav.add_argument("--yes", action="store_true", help="skip live-mode confirmation")
+    nav.add_argument("--tap-mulai", action="store_true",
+                     help="ALSO tap Mulai (starts a round; costs a ticket)")
+    nav.add_argument("--max-steps", type=int, default=None)
+    nav.add_argument("--no-jev", action="store_true", help="disable Jev visual diagnostics")
+    nav.add_argument("--serial", default=None)
+
+    jc = sub.add_parser("jev-check", help="check Codiv Jev configuration and connectivity")
+    jc.add_argument("--ping", action="store_true", help="send live read-only ping requests")
+    jc.add_argument("--provider", default=None, help="specific provider (default: codiv and codiv-visual)")
+
+    pl = sub.add_parser("play", help="orchestrate navigation, HUD ticket check, and rounds")
+    pl.add_argument("--dry-run", action="store_true", help="(default) decide/observe only, zero taps")
+    pl.add_argument("--live", action="store_true", help="send real taps (requires validated recipes)")
+    pl.add_argument("--yes", action="store_true", help="skip live-mode confirmation")
+    pl.add_argument("--max-rounds", type=int, default=1)
+    pl.add_argument("--until-empty", action="store_true", help="play until HUD ticket balance is 0")
+    pl.add_argument("--round-seconds", type=float, default=180.0)
+    pl.add_argument("--no-jev", action="store_true", help="run deterministic without Jev")
+    pl.add_argument("--serial", default=None)
+
     sub.add_parser("calibrate", help="interactive ROI/template calibration")
     rec = sub.add_parser("record", help="record gameplay frames")
     rec.add_argument("--seconds", type=float, default=60)
@@ -470,6 +774,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_run(config, args if args.cmd else build_parser().parse_args(["run"]), logger)
     if args.cmd == "doctor":
         return cmd_doctor(config, logger)
+    if args.cmd == "navigate":
+        return cmd_navigate(config, args, logger)
+    if args.cmd == "jev-check":
+        return cmd_jev_check(config, args, logger)
+    if args.cmd == "play":
+        return cmd_play(config, args, logger)
     if args.cmd == "forward":
         return cmd_forward(config, args, logger)
     if args.cmd == "calibrate":

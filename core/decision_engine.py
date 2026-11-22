@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .cooking_scheduler import Action
+from .cooking_scheduler import Action, station_family
 from .jev_client import ALLOWED_ACTIONS, AMBIGUOUS, JevClient, JevConfig, JevError, build_question, state_for_jev
 
 
@@ -38,9 +38,11 @@ class DecisionTrace:
 
 
 class DecisionEngine:
-    def __init__(self, client: JevClient | None = None, config: dict[str, Any] | None = None):
+    def __init__(self, client: JevClient | None = None, config: dict[str, Any] | None = None,
+                 recipes: Any | None = None):
         self.client = client
         self.config = config or {}
+        self.recipes = recipes
         self.last_source = "deterministic"
         self.last_trace = DecisionTrace()
         self.traces: list[dict[str, Any]] = []
@@ -101,13 +103,56 @@ class DecisionEngine:
         return action
 
     # ------------------------------------------------------------- helpers
+    def _compatible_cook_choices(self, observation) -> list[tuple[Any, str, Any]]:
+        if self.recipes is None:
+            return []
+        choices: list[tuple[Any, str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for c in observation.customers:
+            for entry in getattr(c, "items", []):
+                if entry.outstanding <= 0:
+                    continue
+                recipe = self.recipes.get(entry.food)
+                if recipe is None or not recipe.validated or not recipe.stations:
+                    continue
+                for s in observation.stations:
+                    if s.state != "idle" or getattr(s, "confidence", 1.0) < 0.7:
+                        continue
+                    if s.id in recipe.stations or station_family(s.id) in recipe.stations:
+                        key = (c.id, entry.food, s.id)
+                        if key not in seen:
+                            seen.add(key)
+                            choices.append((c, entry.food, s))
+        return choices
+
     def _ambiguity_of(self, observation, deterministic: Action) -> str | None:
+        if deterministic.reason in {"anticipate", "opening_prep"}:
+            return None
         customers = [c for c in observation.customers if c.item]
         if deterministic.type == "SERVE_CUSTOMER":
-            same_item = [c for c in customers if c.item == deterministic.item]
+            same_item = [
+                c for c in customers
+                if (deterministic.item and c.outstanding(deterministic.item) > 0)
+                or (not deterministic.item and c.item)
+            ]
             if len(same_item) > 1:
+                if all(
+                    getattr(c, "deadline_fill", None) is not None
+                    and getattr(c, "deadline_confidence", 0.0) >= 0.5
+                    for c in same_item
+                ):
+                    fills = sorted(float(c.deadline_fill) for c in same_item)
+                    if fills[1] - fills[0] > 0.08:
+                        return None
                 return "choose_serve_target"
         if deterministic.type == "START_COOKING" and len(observation.stations) > 1:
+            if self.recipes is not None:
+                choices = self._compatible_cook_choices(observation)
+                if len(choices) > 1:
+                    uniq_cust = {c.id for c, _, _ in choices}
+                    uniq_food = {f for _, f, _ in choices}
+                    return "order_priority" if (len(uniq_cust) > 1 or len(uniq_food) > 1) else "choose_station"
+                return None
             idle = [s for s in observation.stations if s.state == "idle"]
             if len(idle) > 1:
                 return "order_priority" if len(customers) > 1 else "choose_station"
@@ -119,28 +164,52 @@ class DecisionEngine:
         cands: list[dict[str, Any]] = []
         if ambiguity == "choose_serve_target":
             for c in observation.customers:
-                if c.item == deterministic.item:
+                matches = (
+                    (deterministic.item and c.outstanding(deterministic.item) > 0)
+                    or (not deterministic.item and c.item == deterministic.item)
+                )
+                if matches:
+                    item_name = deterministic.item or c.item
                     cands.append({
                         "action": "SERVE_CUSTOMER",
                         "id": c.id,
-                        "why": f"customer {c.id} wants {c.item}",
+                        "why": f"customer {c.id} wants {item_name}",
                         "_action": Action("SERVE_CUSTOMER", target_id=c.id, customer=c.id,
-                                          item=c.item, reason="serve_ready_jev", priority=2,
+                                          item=item_name, reason="serve_ready_jev", priority=2,
                                           confidence=c.confidence),
                     })
         elif ambiguity in {"choose_station", "order_priority"}:
-            for s in observation.stations:
-                if s.state != "idle":
-                    continue
-                cands.append({
-                    "action": "START_COOKING",
-                    "id": s.id,
-                    "why": f"station {s.id} idle for {deterministic.item}",
-                    "_action": Action("START_COOKING", target_id=f"station:{s.id}",
-                                      item=deterministic.item, station=s.id,
-                                      customer=deterministic.customer,
-                                      reason="idle_station_jev", priority=4),
-                })
+            if self.recipes is not None:
+                choices = self._compatible_cook_choices(observation)
+                station_ids = [s.id for _, _, s in choices]
+                unique_stations = len(station_ids) == len(set(station_ids))
+                for c, food, s in choices:
+                    cid = s.id if unique_stations else f"{s.id}:{food}:{c.id}"
+                    params = ({"job_eta": s.job_eta}
+                              if getattr(s, "job_eta", None) is not None else {})
+                    cands.append({
+                        "action": "START_COOKING",
+                        "id": cid,
+                        "why": f"station {s.id} idle for {c.id} {food}",
+                        "_action": Action("START_COOKING", target_id=f"station:{s.id}",
+                                          item=food, station=s.id, customer=c.id,
+                                          reason="idle_station_jev", priority=4,
+                                          confidence=min(c.confidence, s.confidence),
+                                          params=params),
+                    })
+            else:
+                for s in observation.stations:
+                    if s.state != "idle":
+                        continue
+                    cands.append({
+                        "action": "START_COOKING",
+                        "id": s.id,
+                        "why": f"station {s.id} idle for {deterministic.item}",
+                        "_action": Action("START_COOKING", target_id=f"station:{s.id}",
+                                          item=deterministic.item, station=s.id,
+                                          customer=deterministic.customer,
+                                          reason="idle_station_jev", priority=4),
+                    })
         elif ambiguity == "recover":
             for s in observation.stations:
                 if s.state == "ready":
@@ -169,8 +238,9 @@ class DecisionEngine:
         return action
 
 
-def build_decision_engine(config: dict[str, Any], client: JevClient | None = None) -> DecisionEngine | None:
+def build_decision_engine(config: dict[str, Any], client: JevClient | None = None,
+                          recipes: Any | None = None) -> DecisionEngine | None:
     jev_cfg = JevConfig.from_config(config.get("jev", {}))
     if not jev_cfg.enabled:
-        return DecisionEngine(client=None, config=config)
-    return DecisionEngine(client=client or JevClient(jev_cfg), config=config)
+        return DecisionEngine(client=None, config=config, recipes=recipes)
+    return DecisionEngine(client=client or JevClient(jev_cfg), config=config, recipes=recipes)

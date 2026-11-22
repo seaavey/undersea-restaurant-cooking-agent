@@ -15,20 +15,22 @@ runtime:
   entry_threshold: 0.85
   entry_post_tap_wait: 2.5
   entry_max_attempts: 2
-  tick_seconds: 0.45          # ~2.2 decisions/s; i5-6200U can afford more if needed
+  tick_seconds: 0.02          # responsive decision tick; ADB capture paces hardware
   session_seconds: 300        # local automation WATCHDOG, not the in-game round length
-  round_seconds_default: 0    # in-game round length; 0 = unknown (never guessed)
+  round_seconds_default: 90   # verified 90s countdown in demo-manual-20261122.mp4
   max_actions_before_resync: 40
-  action_settle_seconds: 0.35
+  action_settle_seconds: 0.15
   detection_timeout_seconds: 3.0
   frame_diff_threshold: 2.0   # mean abs diff (0-255) that counts as "screen changed"
   unknown_state_recovery_attempts: 2
   dry_run: true               # SAFETY: must be false (or `run --live`) to tap
   dedupe_window_seconds: 0.6
-  # Serving: community evidence says drag finished food onto the customer, but
-  # that has never been verified on this device, so the default stays "tap".
-  serve_gesture: tap          # tap | drag
-  drag_duration_ms: 600
+  # Serving: verified across 36/36 real drags onto customer column in demo-manual-20261122.mp4.
+  serve_gesture: drag         # tap | drag
+  drag_duration_ms: 280
+  recreate_on_serve: true
+  tap_sequence_delay_seconds: 0.12
+  tap_sequence_same_point_delay_seconds: 0.28
 
 vision:
   confidence_threshold: 0.78
@@ -44,9 +46,13 @@ vision:
   use_grayscale: true
   temporal_window: 3
   temporal_min_hits: 2
+  deadline_fill_bgr: [30, 208, 79]
+  kitchen_detector: true
+  kitchen_baseline_path: assets/reference/real_session/frame_kitchen_empty.png
 
 capture:
   backend: adb                # adb | scrcpy
+  raw_screencap: true
   recording_dir: logs/recordings
   scrcpy_path: scrcpy
 
@@ -56,7 +62,9 @@ recipes:
 scheduling:
   min_deadline_margin_seconds: 1.2
   max_parallel_orders: 4
-  serve_dedupe_window_seconds: 4.0
+  serve_dedupe_window_seconds: 1.2
+  opening_prep: true
+  proactive_prep: true
   # Backoff after the same action failed twice; released early when a new
   # ingredient-shortage banner appears.
   retry_backoff_seconds: 12.0
@@ -64,11 +72,13 @@ scheduling:
   deadline_abandon_below: 0.05
 
 jev:
-  enabled: false              # keeps the bot fully deterministic until you opt in
-  provider: opencode          # opencode | codiv (openjev-latest)
+  enabled: true               # Codiv-only hybrid advisor (scheduler handles fast execution)
+  provider: codiv             # codiv (openjev-latest)
+  visual_provider: codiv-visual
   timeout_seconds: 8.0
-  max_requests_per_minute: 6
-  min_seconds_between_requests: 4.0
+  # Codiv free tier allows 1,200 RPM / 100M System One input tokens; keep local guard well below that without starving 90s rounds.
+  max_requests_per_minute: 60
+  min_seconds_between_requests: 0.5
   cache_ttl_seconds: 6.0
   confidence_floor: 0.6
   providers:
@@ -82,7 +92,7 @@ jev:
       api_key_env: CODIV_API_KEY
     codiv-visual:
       base_url: https://api.codiv.ai/v1/chat/completions
-      model: clef-flash-1.0
+      model: diffusiongemma-26b
       api_key_env: CODIV_API_KEY
       visual: true
 
@@ -103,3 +113,28 @@ logging:
   level: INFO
   keep_screenshots: 200
   screenshot_on_error: true
+
+navigator:
+  # Screenshot-driven startup navigation (main.py navigate).
+  # Thresholds sit inside the measured gap between screen classes on this
+  # device -- see the docstring in core/game_navigator.py for the numbers.
+  clock_threshold: 0.85
+  mulai_threshold: 0.80
+  event_threshold: 0.95
+  event_resto_threshold: 0.80
+  event_resto_tab_threshold: 0.85
+  popup_threshold: 0.85
+  invite_threshold: 0.85
+  round_confirm_threshold: 0.85
+  settle_seconds: 1.2
+  lobby_settle_seconds: 5.0
+  transition_timeout: 25.0
+  launch_timeout: 65.0
+  poll_interval: 0.9
+  max_steps: 12
+  max_popup_closes: 6
+  frame_diff_threshold: 2.0
+  shot_dir: logs/capture/navigator
+  # Tapping "Mulai" starts a round and spends a ticket. Navigation never does
+  # this on its own; it requires `navigate --tap-mulai` plus the user's consent.
+  allow_ticket_spend: false

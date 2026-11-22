@@ -42,6 +42,7 @@ REASON_CODES = {
     "burn_prevention": 1,
     "serve_ready": 2,
     "deadline_rescue": 3,
+    "opening_prep": 3,
     "idle_station": 4,
     "anticipate": 5,
     "dedupe": 6,
@@ -95,6 +96,8 @@ class WorldState:
         self.blocked_until: dict[str, float] = {}
         self.blocked_reason: dict[str, str] = {}
         self.shortages: list[str] = []
+        self.opening_attempts: dict[str, int] = {}
+        self.total_served: dict[str, int] = {}
 
     # ---------------------------------------------------------------- jobs
     def mark_job(self, station: str, item: str, now: float, eta: float | None = None) -> None:
@@ -106,8 +109,12 @@ class WorldState:
     def job_for(self, station: str) -> dict[str, Any] | None:
         return self.station_jobs.get(station)
 
-    def busy_stations(self) -> list[str]:
-        return [s for s, j in self.station_jobs.items() if j.get("alive", True) and not j.get("finished")]
+    def busy_stations(self, now: float | None = None) -> list[str]:
+        return [
+            s for s, j in self.station_jobs.items()
+            if j.get("alive", True) and not j.get("finished")
+            and not (j.get("eta") is not None and now is not None and now >= j["eta"])
+        ]
 
     # ------------------------------------------------------------ delivery
     def note_delivered(self, customer: str, item: str | None, now: float) -> None:
@@ -116,6 +123,7 @@ class WorldState:
         counts = self.delivered.setdefault(customer, {})
         counts[item] = counts.get(item, 0) + 1
         self.served.setdefault(customer, now)
+        self.total_served[item] = self.total_served.get(item, 0) + 1
 
     def delivered_count(self, customer: str, item: str) -> int:
         return self.delivered.get(customer, {}).get(item, 0)
@@ -123,6 +131,13 @@ class WorldState:
     def recently_served(self, customer: str, now: float, window: float) -> bool:
         ts = self.served.get(customer)
         return ts is not None and (now - ts) < window
+
+    def prune_customers(self, active_ids: set[str]) -> None:
+        """Forget delivery/dedupe state for customers no longer present."""
+        for cid in [k for k in self.delivered if k not in active_ids]:
+            self.delivered.pop(cid, None)
+        for cid in [k for k in self.served if k not in active_ids]:
+            self.served.pop(cid, None)
 
     # --------------------------------------------------------------- blocks
     def block(self, key: str, now: float, seconds: float, reason: str) -> None:
@@ -151,6 +166,17 @@ class WorldState:
 
 
 class Planner:
+    OPENING_PREP_PLAN: tuple[tuple[str, str], ...] = (
+        ("soda", "soda"),
+        ("icecream", "icecream"),
+        ("grill", "burger"),
+        ("plateprep", "burger"),
+        ("fryer_chicken", "chicken"),
+        ("fryer_fries", "fries"),
+        ("oven", "pizza"),
+    )
+    OPENING_TOPUP_STATIONS: frozenset[str] = frozenset({"soda", "icecream", "grill", "plateprep"})
+
     def __init__(self, recipes: RecipeBook, config: dict[str, Any] | None = None,
                  require_validated: bool = True):
         cfg = config or {}
@@ -160,6 +186,9 @@ class Planner:
         self.max_parallel_orders = int(cfg.get("max_parallel_orders", 4))
         self.serve_dedupe_window = float(cfg.get("serve_dedupe_window_seconds", 4.0))
         self.retry_backoff_seconds = float(cfg.get("retry_backoff_seconds", 12.0))
+        self.opening_prep = bool(cfg.get("opening_prep", False))
+        self.opening_urgent_deadline = float(cfg.get("opening_urgent_deadline", 0.35))
+        self.proactive_prep = bool(cfg.get("proactive_prep", False))
         # A card this close to empty is written off; the fraction is not seconds.
         self.deadline_abandon_below = float(cfg.get("deadline_abandon_below", 0.05))
         # Filled from verified shop observations only (core/shop_state.py).
@@ -204,19 +233,25 @@ class Planner:
             self.capacity_mismatch = len(obs.customers) - self.max_customers
 
         # 1. Stop food burning: anything fully cooked or flagged ready gets collected first.
-        for station in obs.stations:
-            if station.state == "ready" and station.confidence >= 0.7:
-                key = f"COLLECT_READY_ITEM:{station.id}"
-                if state.is_blocked(key, now):
-                    continue
-                return Action("COLLECT_READY_ITEM", target_id=f"station:{station.id}",
-                              station=station.id, item=station.product,
-                              reason="burn_prevention", priority=1)
+        ready_stations = [
+            s for s in obs.stations
+            if s.state == "ready" and s.confidence >= 0.7
+            and not state.is_blocked(f"COLLECT_READY_ITEM:{s.id}", now)
+        ]
+        if ready_stations:
+            return self._collect_ready_action(ready_stations)
 
         # 2. Serve a customer whose food is ready.
-        best_serve = self._pick_serve(obs, state, now, deadlines)
+        best_serve = self._pick_serve(obs, state, now, deadlines, session_remaining=session_remaining)
         if best_serve is not None:
             return best_serve
+
+        # 2.5 Opening full-fill: initialize all stations at round start before normal order
+        # preemption, yielding only if a waiting customer's deadline bar is critically low.
+        if self.opening_prep and (session_remaining is None or session_remaining > 15.0):
+            opening = self._opening_action(obs, state, now, session_remaining)
+            if opening is not None:
+                return opening
 
         # 3. Deadline rescue: start cooking for the most urgent order if a station is free.
         for customer, food in self._orders_by_urgency(obs, deadlines):
@@ -227,7 +262,7 @@ class Planner:
                 return action
 
         # 4. Use idle stations for any outstanding order.
-        if len(state.busy_stations()) < self.max_parallel_orders:
+        if len(state.busy_stations(now)) < self.max_parallel_orders:
             for customer, food in self._orders_by_urgency(obs, deadlines):
                 action = self._cook_action(customer, food, obs, state, now,
                                            reason="idle_station", priority=4,
@@ -235,13 +270,222 @@ class Planner:
                 if action is not None:
                     return action
 
-        # 5. Anticipation is a no-op by default: without evidence of the next order
-        #    it is never "safe", so we only report it as available.
+        # 5. Anticipate when proactive_prep is enabled and round time remains.
+        # Pass 1 fills every dish with zero ready stock; Pass 2 tops up partially empty stations.
+        if self.proactive_prep and (session_remaining is None or session_remaining > 8.0):
+            ready_set = {canonical_item(r) for r in obs.ready_items}
+            for allow_topup in (False, True):
+                for food in ("soda", "icecream", "chicken", "fries", "burger", "pizza"):
+                    if (not allow_topup and food in ready_set) or not self._food_available(food):
+                        continue
+                    recipe = self.recipes.get(food)
+                    if recipe is None or (self.require_validated and not recipe.validated):
+                        continue
+                    if session_remaining is not None and recipe.duration_hint and \
+                            session_remaining * 0.9 < recipe.duration_hint:
+                        continue
+                    if self._already_cooking(food, state, now):
+                        continue
+                    station = self._pick_station(obs, state, now, recipe)
+                    if station is None:
+                        continue
+                    key = f"START_COOKING:{station.id}:{food}"
+                    if state.is_blocked(key, now):
+                        continue
+                    params = ({"job_eta": station.job_eta}
+                              if getattr(station, "job_eta", None) is not None else {})
+                    return Action("START_COOKING", target_id=f"station:{station.id}", item=food,
+                                  station=station.id, customer=None, reason="anticipate",
+                                  priority=5, confidence=station.confidence, params=params)
+
         return Action("WAIT", reason="dedupe", priority=6)
 
     # --------------------------------------------------------------- helpers
+    @staticmethod
+    def _collect_ready_action(stations: list[StationSlot]) -> Action:
+        """Collect all ready stations, batching 2+ multi-tap stations into one interleaved burst."""
+        with_seq = [s for s in stations if getattr(s, "tap_sequence", None)]
+        if len(stations) == 1 or len(with_seq) < 2:
+            s = stations[0]
+            return Action("COLLECT_READY_ITEM", target_id=f"station:{s.id}",
+                          station=s.id, item=s.product,
+                          reason="burn_prevention", priority=1)
+        collects: list[tuple[int, int]] = []
+        reloads: list[list[tuple[int, int]]] = []
+        for s in with_seq:
+            pts = [p.as_tuple() for p in s.tap_sequence]
+            if len(pts) >= 2:
+                tail = pts[-1]
+                collects.extend(p for p in pts if p != tail)
+                rel = [p for p in pts if p == tail]
+                if rel:
+                    reloads.append(rel)
+            else:
+                collects.extend(pts)
+        # Longest reload queue first so repeats on the same raw drawer stay spaced apart.
+        reloads.sort(key=len, reverse=True)
+        combined = list(collects)
+        while any(reloads):
+            for q in reloads:
+                if q:
+                    combined.append(q.pop(0))
+        first = with_seq[0]
+        return Action(
+            "COLLECT_READY_ITEM",
+            target_id=f"station:{first.id}",
+            station=first.id,
+            item=first.product,
+            reason="burn_prevention",
+            priority=1,
+            params={"stations": [s.id for s in with_seq], "tap_sequence": combined},
+        )
+
+    def _eligible_opening_station(
+        self,
+        obs: GameObservation,
+        state: WorldState,
+        now: float,
+        session_remaining: float | None,
+        by_id: dict[str, StationSlot],
+        station_id: str,
+        food: str,
+    ) -> StationSlot | None:
+        if not self._food_available(food):
+            return None
+        recipe = self.recipes.get(food)
+        if recipe is None or (self.require_validated and not recipe.validated):
+            return None
+        if session_remaining is not None and recipe.duration_hint and \
+                session_remaining * 0.9 < recipe.duration_hint:
+            return None
+        station = by_id.get(station_id)
+        if station is None or station.confidence < 0.7 or station.state not in USABLE_STATION_STATES:
+            return None
+        if not self._station_compatible(station.id, recipe.stations):
+            return None
+        job = state.station_jobs.get(station.id)
+        if job and not job.get("finished"):
+            eta = job.get("eta")
+            if eta is None or now < eta:
+                return None
+        if not self._capacity_allows(station.id, obs, state):
+            return None
+        if state.is_blocked(f"START_COOKING:{station.id}:{food}", now):
+            return None
+        return station
+
+    @staticmethod
+    def _interleave_opening_burst(
+        entries: list[tuple[str, str, StationSlot]],
+    ) -> list[tuple[int, int]]:
+        """Interleave multi-station opening taps across waves to eliminate cooldown stalls."""
+        pts_by_id = {
+            sid: [p.as_tuple() for p in st.tap_sequence]
+            for sid, _, st in entries
+        }
+        pp_pts = pts_by_id.pop("plateprep", [])
+        bun_end = 0
+        while bun_end < len(pp_pts) and pp_pts[bun_end] == pp_pts[0]:
+            bun_end += 1
+        bun_pts, veg_pts = pp_pts[:bun_end], pp_pts[bun_end:]
+
+        ov_pts = pts_by_id.pop("oven", [])
+        ov_wave12, ov_pizza3 = ov_pts[:6], ov_pts[6:]
+
+        soda_pts = pts_by_id.pop("soda", [])
+        ice_pts = pts_by_id.pop("icecream", [])
+        grill_pts = pts_by_id.pop("grill", [])
+        fc_pts = pts_by_id.pop("fryer_chicken", [])
+        ff_pts = pts_by_id.pop("fryer_fries", [])
+        aux_pts = fc_pts + ff_pts + ov_wave12
+
+        burst: list[tuple[int, int]] = []
+        while any((soda_pts, ice_pts, grill_pts, bun_pts, aux_pts)):
+            for q in (soda_pts, ice_pts, grill_pts, bun_pts):
+                if q:
+                    burst.append(q.pop(0))
+            for _ in range(2):
+                if aux_pts:
+                    burst.append(aux_pts.pop(0))
+        burst.extend(veg_pts)
+        burst.extend(ov_pizza3)
+        for leftover in pts_by_id.values():
+            burst.extend(leftover)
+        return burst
+
+    def _opening_action(self, obs: GameObservation, state: WorldState, now: float,
+                        session_remaining: float | None) -> Action | None:
+        """Stock opening stations in one interleaved burst or fall back to single-station top-up."""
+        if any(
+            c.deadline_fill is not None
+            and c.deadline_confidence >= 0.5
+            and c.deadline_fill <= self.opening_urgent_deadline
+            for c in obs.customers
+        ):
+            return None
+        by_id = {s.id: s for s in obs.stations}
+
+        # Pass 0: combine all eligible unattempted stations when 2+ expose tap_sequence.
+        eligible: list[tuple[str, str, StationSlot]] = []
+        for station_id, food in self.OPENING_PREP_PLAN:
+            if state.opening_attempts.get(station_id, 0) > 0:
+                continue
+            station = self._eligible_opening_station(
+                obs, state, now, session_remaining, by_id, station_id, food
+            )
+            if station is not None:
+                eligible.append((station_id, food, station))
+        if eligible:
+            burst_entries = [e for e in eligible if getattr(e[2], "tap_sequence", None)]
+            if len(burst_entries) >= 2:
+                burst = self._interleave_opening_burst(burst_entries)
+                first_sid, first_food, first_st = burst_entries[0]
+                return Action(
+                    "START_COOKING",
+                    target_id=f"station:{first_sid}",
+                    item=first_food,
+                    station=first_sid,
+                    customer=None,
+                    reason="opening_prep",
+                    priority=3,
+                    confidence=min(st.confidence for _, _, st in burst_entries),
+                    params={
+                        "job_eta": first_st.job_eta,
+                        "stations": [sid for sid, _, _ in burst_entries],
+                        "station_items": [
+                            (sid, food, getattr(st, "job_eta", None))
+                            for sid, food, st in burst_entries
+                        ],
+                        "tap_sequence": burst,
+                    },
+                )
+            first_sid, first_food, first_st = eligible[0]
+            params = ({"job_eta": first_st.job_eta}
+                      if getattr(first_st, "job_eta", None) is not None else {})
+            return Action("START_COOKING", target_id=f"station:{first_sid}", item=first_food,
+                          station=first_sid, customer=None, reason="opening_prep",
+                          priority=3, confidence=first_st.confidence, params=params)
+
+        # Pass 1: one-time retry for top-up stations still idle with zero served dishes.
+        for station_id, food in self.OPENING_PREP_PLAN:
+            if station_id not in self.OPENING_TOPUP_STATIONS:
+                continue
+            if state.total_served.get(food, 0) != 0 or state.opening_attempts.get(station_id, 0) != 1:
+                continue
+            station = self._eligible_opening_station(
+                obs, state, now, session_remaining, by_id, station_id, food
+            )
+            if station is not None:
+                params = ({"job_eta": station.job_eta}
+                          if getattr(station, "job_eta", None) is not None else {})
+                return Action("START_COOKING", target_id=f"station:{station.id}", item=food,
+                              station=station.id, customer=None, reason="opening_prep",
+                              priority=3, confidence=station.confidence, params=params)
+        return None
+
     def _pick_serve(self, obs: GameObservation, state: WorldState, now: float,
-                    deadlines: dict[str, float] | None = None) -> Action | None:
+                    deadlines: dict[str, float] | None = None,
+                    session_remaining: float | None = None) -> Action | None:
         """Serve the most urgent customer whose dish is already ready."""
         deadlines = deadlines or {}
         for customer in sorted(obs.customers, key=lambda c: (deadlines.get(c.id, 1e9), c.id)):
@@ -260,9 +504,14 @@ class Planner:
                     key = f"SERVE_CUSTOMER:{customer.id}:{entry.food}"
                     if state.is_blocked(key, now):
                         continue
+                    params = (
+                        {"skip_recreate": True}
+                        if session_remaining is not None and session_remaining < 4.0
+                        else {}
+                    )
                     return Action("SERVE_CUSTOMER", target_id=customer.id, customer=customer.id,
                                   item=entry.food, reason="serve_ready", priority=2,
-                                  confidence=customer.confidence)
+                                  confidence=customer.confidence, params=params)
         return None
 
     def _orders_by_urgency(self, obs: GameObservation, deadlines: dict[str, float]) -> list[tuple[OrderSlot, str]]:
@@ -293,7 +542,7 @@ class Planner:
             return None
         if recipe.duration_hint and self._would_be_stale(customer, now, recipe.duration_hint):
             return None
-        if self._already_cooking(food, state):
+        if self._already_cooking(food, state, now):
             return None
         station = self._pick_station(obs, state, now, recipe)
         if station is None:
@@ -301,9 +550,12 @@ class Planner:
         key = f"START_COOKING:{station.id}:{food}"
         if state.is_blocked(key, now):
             return None
+        params = ({"job_eta": station.job_eta}
+                  if getattr(station, "job_eta", None) is not None else {})
         return Action("START_COOKING", target_id=f"station:{station.id}", item=food,
                       station=station.id, customer=customer.id, reason=reason,
-                      priority=priority, confidence=min(customer.confidence, station.confidence))
+                      priority=priority, confidence=min(customer.confidence, station.confidence),
+                      params=params)
 
     def _would_be_stale(self, customer: OrderSlot, now: float, duration: float) -> bool:
         """Do not start cooking for a customer who is about to leave.
@@ -318,9 +570,12 @@ class Planner:
         return fill <= self.deadline_abandon_below
 
     @staticmethod
-    def _already_cooking(food: str, state: WorldState) -> bool:
-        return any(j.get("item") == food and j.get("alive", True) and not j.get("finished")
-                   for j in state.station_jobs.values())
+    def _already_cooking(food: str, state: WorldState, now: float | None = None) -> bool:
+        return any(
+            j.get("item") == food and j.get("alive", True) and not j.get("finished")
+            and not (j.get("eta") is not None and now is not None and now >= j["eta"])
+            for j in state.station_jobs.values()
+        )
 
     def _pick_station(self, obs: GameObservation, state: WorldState, now: float,
                       recipe: Recipe) -> StationSlot | None:
@@ -408,10 +663,23 @@ class Scheduler:
         now = now or self.clock.now()
         if ok:
             self.failures.pop(action.key(), None)
-            if action.type == "START_COOKING" and action.station and action.item:
-                self.state.mark_job(action.station, action.item, now)
-            if action.type == "COLLECT_READY_ITEM" and action.station:
-                self.state.clear_job(action.station)
+            if action.type == "START_COOKING":
+                entries = (action.params or {}).get("station_items") or (
+                    [(action.station, action.item, (action.params or {}).get("job_eta"))]
+                    if action.station and action.item else []
+                )
+                for sid, food, j_eta in entries:
+                    eta = (now + float(j_eta)) if j_eta is not None else None
+                    self.state.mark_job(sid, food, now, eta=eta)
+                    self.state.opening_attempts[sid] = (
+                        self.state.opening_attempts.get(sid, 0) + 1
+                    )
+            if action.type == "COLLECT_READY_ITEM":
+                sids = (action.params or {}).get("stations") or (
+                    [action.station] if action.station else []
+                )
+                for sid in sids:
+                    self.state.clear_job(sid)
             if action.type == "SERVE_CUSTOMER" and action.customer:
                 self.state.note_delivered(action.customer, action.item, now)
         else:
