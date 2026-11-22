@@ -24,6 +24,7 @@ STATION_PREFIX = "station:"
 INGREDIENT_PREFIX = "ingredient:"
 PRODUCT_PREFIX = "product:"
 MISC_PREFIX = "misc:"
+SHORTAGE_PREFIX = "shortage:"
 
 
 def canonical_item(name: str) -> str:
@@ -52,16 +53,39 @@ BUILTIN_ALIASES = {
 
 
 @dataclass
+class OrderItem:
+    """One requested dish on a card, with the quantity already served.
+
+    `remaining is None` means "not read yet" — it must never be treated as 0.
+    """
+
+    food: str
+    quantity: int = 1
+    remaining: int | None = None
+
+    @property
+    def outstanding(self) -> int:
+        return self.quantity if self.remaining is None else max(0, self.remaining)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"food": self.food, "quantity": self.quantity, "remaining": self.remaining}
+
+
+@dataclass
 class OrderSlot:
-    """A single waiting customer + what they want."""
+    """A single waiting customer + what they want.
+
+    `items` is the real model (a card can ask for several dishes, or the same
+    dish several times). `item`/`quantity` remain the flat view used by the
+    scheduler's reason strings and the presentation layer.
+    """
 
     id: str
     order_box: Box
     tap_point: Point
-    item: str | None
-    quantity: int
-    confidence: float
-    order_confidence: float
+    items: list[OrderItem] = field(default_factory=list)
+    confidence: float = 0.0
+    order_confidence: float = 0.0
     ingredients: list[str] = field(default_factory=list)
     served: bool = False
     first_seen: float = 0.0
@@ -71,14 +95,26 @@ class OrderSlot:
     deadline_confidence: float = 0.0
 
     @property
+    def item(self) -> str | None:
+        return self.items[0].food if self.items else None
+
+    @property
+    def quantity(self) -> int:
+        return sum(i.quantity for i in self.items)
+
+    def outstanding(self, food: str) -> int:
+        return sum(i.outstanding for i in self.items if i.food == food)
+
+    @property
     def reliable(self) -> bool:
-        return self.item is not None and self.order_confidence >= 0.0
+        return bool(self.items) and self.order_confidence >= 0.0
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "order": self.item,
             "quantity": self.quantity,
+            "items": [i.as_dict() for i in self.items],
             "confidence": round(self.order_confidence, 3),
             "customer_confidence": round(self.confidence, 3),
             "ingredients": list(self.ingredients),
@@ -122,6 +158,7 @@ class GameObservation:
     stations: list[StationSlot] = field(default_factory=list)
     inventory: list[str] = field(default_factory=list)
     ready_items: list[str] = field(default_factory=list)
+    shortages: list[str] = field(default_factory=list)
     timer_ratio: float = 0.0
     timer_confidence: float = 0.0
     raw_detections: list[Detection] = field(default_factory=list)
@@ -136,6 +173,7 @@ class GameObservation:
             "stations": [s.as_dict() for s in self.stations],
             "inventory": self.inventory,
             "ready_items": self.ready_items,
+            "shortages": self.shortages,
             "timer_ratio": round(self.timer_ratio, 3),
             "timer_confidence": round(self.timer_confidence, 3),
             "warnings": self.warnings,
@@ -150,6 +188,10 @@ class OrderDetector:
         cfg = config or {}
         self.confidence_threshold = float(cfg.get("confidence_threshold", 0.78))
         self.order_threshold = float(cfg.get("order_confidence_threshold", 0.82))
+        # Extra sweep for order icons drawn left of the order strip. Measured on
+        # 34 real frames it only ever produced sub-threshold flicker, and it
+        # costs ~3x the primary pass, so it is off unless asked for.
+        self.search_outside_order_roi = bool(cfg.get("search_outside_order_roi", False))
         self.tracker = TemporalTracker(
             window=int(cfg.get("temporal_window", 3)),
             min_hits=int(cfg.get("temporal_min_hits", 2)),
@@ -174,25 +216,26 @@ class OrderDetector:
             self._next_id += 1
         return self._customer_ids[key]
 
-    def _classify(self, detections: list[Detection], prefix: str) -> list[Detection]:
-        return [d for d in detections if d.label.startswith(prefix)]
-
     def _slot_orders(self, order_box: Box, all_orders: list[Detection],
-                     used: set[int] | None = None) -> tuple[str | None, int, float, list[str], int | None]:
-        """Pick the order icon belonging to this customer card.
+                     used: set[int] | None = None) -> tuple[list[str], float, list[str], list[int]]:
+        """Pick the order icons belonging to this customer card.
 
-        A bubble belongs to the nearest card *above* it; each icon is consumed
-        by exactly one card so two adjacent customers can never share an order.
+        One icon is always claimed by nearest cost. Additional icons are only
+        claimed when they sit *inside* the card (or overlap it strongly), which
+        is how a multi-item card draws them — a merely nearby icon may belong
+        to the neighbouring customer, so it is not stolen.
         """
         used = used or set()
         best: Detection | None = None
         best_idx: int | None = None
         best_cost = float("inf")
+        inside: list[tuple[float, int, Detection]] = []
         for idx, det in enumerate(all_orders):
             if det.box is None or idx in used:
                 continue
             if _contains_center(order_box, det.box) or _iou_simple(order_box, det.box) > 0.15:
                 cost = 0.0 + (1.0 - det.confidence)
+                inside.append((cost, idx, det))
             else:
                 ox, oy = order_box.center.x, order_box.center.y
                 cx, cy = det.box.center.x, det.box.center.y
@@ -204,10 +247,21 @@ class OrderDetector:
             if cost < best_cost:
                 best, best_idx, best_cost = det, idx, cost
         if best is None:
-            return None, 0, 0.0, [], None
-        item = _strip(best.label, ORDER_PREFIX)
-        qty = int(best.extra.get("quantity", 1))
-        return item, qty, best.confidence, list(best.extra.get("ingredients") or []), best_idx
+            return [], 0.0, [], []
+        claimed = [(best_cost, best_idx, best)] + [c for c in inside if c[1] != best_idx]
+        foods: list[str] = []
+        ingredients: list[str] = []
+        taken: list[int] = []
+        confidence = 0.0
+        for cost, idx, det in sorted(claimed, key=lambda c: c[0]):
+            item = _strip(det.label, ORDER_PREFIX)
+            if not item:
+                continue
+            foods.append(item)
+            ingredients.extend(det.extra.get("ingredients") or [])
+            taken.append(idx)
+            confidence = max(confidence, det.confidence)
+        return foods, confidence, ingredients, taken
 
     # ----------------------------------------------------------------- main
     def detect(self, frame, img: np.ndarray | None = None) -> GameObservation:
@@ -231,15 +285,20 @@ class OrderDetector:
         progress_roi = self.profile.scaled_roi("progress", w, h)
         timer_roi = self.profile.scaled_roi("timer", w, h)
         inventory_roi = self.profile.scaled_roi("inventory", w, h)
+        shortage_roi = self.profile.scaled_roi("shortage", w, h)
 
         customer_hits = self.engine.detect_any(img, self._names_with_prefix("customer"), region=customers_roi) \
             if self._names_with_prefix("customer") else []
-        order_hits = self.engine.detect_any(img, self._names_with_prefix(ORDER_PREFIX), region=orders_roi) \
-            if self._names_with_prefix(ORDER_PREFIX) else []
-        # bubbles can also pop up outside the strip (e.g. stacked on a busy card)
-        order_hits += [d for d in self.engine.detect_any(
-            img, self._names_with_prefix(ORDER_PREFIX), region=customers_roi)
-            if not any(o.box and d.box and _iou_simple(o.box, d.box) > 0.5 for o in order_hits)]
+        order_names = self._names_with_prefix(ORDER_PREFIX)
+        order_hits = self.engine.detect_any(img, order_names, region=orders_roi) if order_names else []
+        # Bubbles can also draw outside the order strip. That second sweep costs
+        # ~3x the primary one on a 1142x260 band, so it only runs when an order
+        # was actually found nearby but not explained by the strip.
+        if order_names and self.search_outside_order_roi and (customer_hits or order_hits):
+            extras = self.engine.detect_any(img, order_names, region=_outside(customers_roi, orders_roi))
+            order_hits += [d for d in extras
+                           if not any(o.box and d.box and _iou_simple(o.box, d.box) > 0.5
+                                      for o in order_hits)]
         station_hits = self.engine.detect_any(img, self._names_with_prefix(STATION_PREFIX), region=stations_roi) \
             if self._names_with_prefix(STATION_PREFIX) else []
         inventory_hits = self.engine.detect_any(img, self._names_with_prefix(INGREDIENT_PREFIX), region=inventory_roi) \
@@ -260,45 +319,39 @@ class OrderDetector:
         for det in sorted(confirmed_customers, key=lambda d: (d.box.x if d.box else 0)):
             if det.box is None or det.confidence < self.confidence_threshold:
                 continue
-            item, qty, order_conf, ingredients, took = self._slot_orders(det.box, order_hits, used_orders)
-            if took is not None:
-                used_orders.add(took)
+            foods, order_conf, ingredients, took = self._slot_orders(det.box, order_hits, used_orders)
+            used_orders.update(took)
             cid = self._stable_id(det.box)
             slot = OrderSlot(
                 id=cid,
                 order_box=det.box,
                 tap_point=det.point or det.box.center,
-                item=canonical_item(item) if item else None,
-                quantity=qty or 1 if item else 0,
+                items=[OrderItem(food=canonical_item(f)) for f in foods],
                 confidence=det.confidence,
                 order_confidence=order_conf,
                 ingredients=[canonical_item(i) for i in ingredients],
             )
             self._read_deadline(slot, img, w, h)
             obs.customers.append(slot)
-            if item is None:
+            if not foods:
                 obs.warnings.append(f"{cid}: order item unknown (no order:* template matched)")
             elif order_conf < self.order_threshold:
                 obs.warnings.append(f"{cid}: order confidence {order_conf:.2f} below gate")
 
         # Orders without a customer card (e.g. bubble-only layout) still surface.
-        matched_order_ids = set()
-        for slot in obs.customers:
-            if slot.item:
-                matched_order_ids.add(slot.item)
         if not obs.customers and order_hits:
             for det in order_hits:
                 if det.box is None or det.confidence < self.order_threshold:
                     continue
                 if not det.label.startswith(ORDER_PREFIX):
                     continue
-                item = _strip(det.label, ORDER_PREFIX)
+                food = _strip(det.label, ORDER_PREFIX)
                 obs.customers.append(OrderSlot(
                     id=self._stable_id(det.box),
                     order_box=det.box,
                     tap_point=det.point or det.box.center,
-                    item=item,
-                    quantity=int(det.extra.get("quantity", 1)),
+                    items=[OrderItem(food=canonical_item(food),
+                                     quantity=int(det.extra.get("quantity", 1)))],
                     confidence=det.confidence,
                     order_confidence=det.confidence,
                 ))
@@ -336,6 +389,20 @@ class OrderDetector:
                 history.pop(0)
             slot.state = self._station_state(slot, history, reading)
             obs.stations.append(slot)
+
+        # ---- shortages (the "Bahan tidak tersedia: <item>" banner)
+        # Detected by template, never by OCR guess: `shortage:<ingredient>` when
+        # the banner template names the ingredient, `shortage:any` when it cannot.
+        shortage_names = self._names_with_prefix(SHORTAGE_PREFIX)
+        shortage_hits = self.engine.detect_any(img, shortage_names, region=shortage_roi) \
+            if shortage_names else []
+        names = {_strip(d.label, SHORTAGE_PREFIX) for d in shortage_hits
+                 if d.confidence >= self.confidence_threshold}
+        obs.shortages = sorted(n for n in names if n != "any")
+        if "any" in names and not obs.shortages:
+            obs.shortages = ["unknown"]
+        if obs.shortages:
+            obs.warnings.append(f"ingredient shortage banner: {', '.join(obs.shortages)}")
 
         # ---- inventory / ready items
         obs.inventory = sorted({d.label.split(INGREDIENT_PREFIX, 1)[1] for d in inventory_hits
@@ -429,6 +496,13 @@ class OrderDetector:
 
     def _is_full(self, box: Box) -> bool:
         return box.x == 0 and box.y == 0 and box.w == 0 and box.h == 0
+
+
+def _outside(outer: Box, inner: Box) -> Box:
+    """The part of `outer` to the left of `inner` (order strip sits at the right)."""
+    if inner.x <= outer.x:
+        return outer
+    return Box(outer.x, outer.y, inner.x - outer.x, outer.h)
 
 
 def _dedupe(detections: list[Detection], center_frac: float = 0.45) -> list[Detection]:
