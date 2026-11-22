@@ -182,10 +182,11 @@ class Planner:
         self.round_seconds = getattr(constraints, "round_seconds", None)
         self.station_capacity = dict(getattr(constraints, "station_capacity", {}) or {})
         foods = getattr(constraints, "unlocked_foods", None)
-        self.unlocked_foods = set(foods) if foods else None
+        self.unlocked_foods = set(foods) if foods is not None else None
 
     def _capacity_for(self, station_id: str) -> int | None:
-        return self.station_capacity.get(station_family(station_id)) or \
+        family = station_family(station_id)
+        return self.station_capacity[family] if family in self.station_capacity else \
             self.station_capacity.get(station_id)
 
     # ------------------------------------------------------------------ main
