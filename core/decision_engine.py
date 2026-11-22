@@ -55,11 +55,15 @@ class DecisionEngine:
         ambiguity = self._ambiguity_of(observation, deterministic)
         if ambiguity is None:
             return deterministic
-        candidates = self._candidates(observation, deterministic, ambiguity)
+        candidates = [c for c in self._candidates(observation, deterministic, ambiguity)
+                      if str(c.get("action")) in ALLOWED_ACTIONS]
         if len(candidates) < 2:
             return deterministic
         state = state_for_jev(observation, session_remaining)
         question = build_question(observation, ambiguity, candidates)
+        # build_question keeps input order and only assigns unique ids, so the
+        # answer id maps back to exactly one candidate.
+        by_id = {o["id"]: c for c, o in zip(candidates, question["candidates"])}
         self.last_trace = DecisionTrace(source="jev_attempt", ambiguity=ambiguity, candidates=candidates)
         try:
             resp = self.client.decide(state, question)
@@ -69,16 +73,22 @@ class DecisionEngine:
             self.last_trace.fallback_reason = str(exc)
             self.traces.append(self.last_trace.as_dict())
             return deterministic
-        chosen = next((c for c in candidates if str(c.get("id", "")) == resp.choice), None)
-        if chosen is None or str(chosen.get("action")) not in ALLOWED_ACTIONS:
+        chosen = by_id.get(resp.choice)
+        reason = ""
+        if chosen is None:
+            reason = f"choice {resp.choice!r} not among candidates"
+        elif str(chosen.get("action")) not in ALLOWED_ACTIONS:
+            reason = f"candidate action {chosen.get('action')!r} not allowed"
+        if reason:
             self.last_source = "fallback"
             self.last_trace.source = "fallback"
-            self.last_trace.fallback_reason = f"choice {resp.choice!r} not among candidates"
+            self.last_trace.fallback_reason = reason
             self.traces.append(self.last_trace.as_dict())
             return deterministic
         action = self._action_from_candidate(chosen, deterministic)
         if action is None:
             self.last_source = "fallback"
+            self.last_trace.source = "fallback"
             self.last_trace.fallback_reason = "candidate not executable"
             self.traces.append(self.last_trace.as_dict())
             return deterministic
@@ -154,7 +164,7 @@ class DecisionEngine:
             if cand.get("action") == "WAIT":
                 return Action("WAIT", reason="jev_wait", priority=6)
             return None
-        if action.type not in ALLOWED_ACTIONS:
+        if action.type not in ALLOWED_ACTIONS or action.type != cand.get("action"):
             return None
         return action
 

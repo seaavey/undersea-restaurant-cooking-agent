@@ -11,6 +11,10 @@ Hard rules enforced here, not by trust:
   scheduler (`DecisionEngine.arbitrate`);
 * request budget: rate limiter + minimum spacing + response cache keyed by a
   state digest, so the API is never hit per frame.
+*
+* Choice contract: candidate ids are unique, non-empty strings. The model returns
+  one offered candidate id as `choice`; the client accepts only that id, and
+  the engine executes the corresponding candidate's declared action.
 """
 
 from __future__ import annotations
@@ -42,9 +46,9 @@ AMBIGUOUS = {"choose_serve_target", "choose_station", "order_priority", "recover
 SYSTEM_PROMPT = (
     "You are the decision arbiter for a cooking minigame automation agent. "
     "You receive the current game state and a list of legal actions. "
-    "Choose exactly one action from the list. Never invent actions, never answer "
-    "with coordinates, never explain more than one short sentence. "
-    'Answer with strict JSON: {"choice": "<ACTION_ID>", "reason": "<short>"}.'
+    "Choose exactly one candidate `id` from the list. Return that id unchanged as `choice`. "
+    "Never invent ids, never answer with coordinates, never explain more than one short sentence. "
+    'Answer with strict JSON: {"choice": "<CANDIDATE_ID>", "reason": "<short>"}.'
 )
 
 
@@ -183,6 +187,10 @@ class JevClient:
     def decide(self, state: dict[str, Any], question: dict[str, Any],
                provider: str | None = None, visual: bool = False) -> JevResponse:
         provider = provider or ("codiv-visual" if visual else self.config.provider)
+        offered = {str(c.get("id", "")).strip() for c in question.get("candidates", [])}
+        offered.discard("")
+        if not offered:
+            raise JevError("question has no candidate ids")
         digest = self._digest(state, question) + provider
         cached = self._cache.get(digest)
         now = self.clock.now()
@@ -235,9 +243,9 @@ class JevClient:
         if not parsed:
             self.failures += 1
             raise JevError(f"unparseable response: {text[:200]!r}")
-        choice = str(parsed.get("choice") or "").strip().upper()
-        if choice not in ALLOWED_ACTIONS:
-            raise JevError(f"model chose illegal action {choice!r}")
+        choice = str(parsed.get("choice") or "").strip()
+        if choice not in offered:
+            raise JevError(f"model chose unoffered candidate id {choice!r}")
         resp = JevResponse(choice=choice, reason=str(parsed.get("reason", ""))[:200], raw=text,
                            provider=provider, model=model, latency=latency)
         self._cache[digest] = (self.clock.now(), resp)
@@ -283,15 +291,30 @@ def _extract_text(raw: str) -> str:
 
 
 def build_question(observation, ambiguity: str, candidates: list[dict[str, Any]]) -> dict[str, Any]:
-    """Question payload with explicit, discrete choices. No coordinates."""
+    """Question payload with explicit, discrete choices. No coordinates.
+
+    Candidate `id` is the single answer token. Ids are made unique here (with a
+    stable `#2` suffix) and `DecisionEngine` resolves the answer by the same id,
+    so the client and the engine cannot disagree about what was offered.
+    """
+    ids: set[str] = set()
+    offered = []
+    for c in candidates:
+        if c.get("action") not in ALLOWED_ACTIONS:
+            continue
+        # Stable suffixes keep duplicate or empty source identifiers selectable.
+        base = str(c.get("id", "")).strip() or "candidate"
+        candidate_id = base
+        suffix = 2
+        while candidate_id in ids:
+            candidate_id = f"{base}#{suffix}"
+            suffix += 1
+        ids.add(candidate_id)
+        offered.append({"action": c["action"], "id": candidate_id, "why": c.get("why", "")})
     return {
         "ambiguity": ambiguity,
-        "instructions": "Pick one action id from candidates. If unsure pick REOBSERVE.",
-        "candidates": [
-            {"action": c["action"], "id": str(c.get("id", "")), "why": c.get("why", "")}
-            for c in candidates
-            if c.get("action") in ALLOWED_ACTIONS
-        ],
+        "instructions": "Pick exactly one candidate id from candidates and return it unchanged as choice.",
+        "candidates": offered,
     }
 
 
