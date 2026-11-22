@@ -47,7 +47,7 @@ class GateResult:
 
 class EntryGate:
     def __init__(self, engine, controller, capture, config: dict[str, Any] | None = None,
-                 logger=None):
+                 logger=None, ticket_reader=None):
         cfg = config or {}
         self.engine = engine
         self.controller = controller
@@ -59,6 +59,7 @@ class EntryGate:
         self.change_threshold = float(cfg.get("frame_diff_threshold", 2.0))
         self.max_attempts = int(cfg.get("entry_max_attempts", 2))
         self.forbidden_check = cfg.get("forbidden_check")  # callable(x, y, w, h) -> bool
+        self.ticket_reader = ticket_reader
 
     # ------------------------------------------------------------------ find
     def find_entry(self, img) -> Detection | None:
@@ -95,6 +96,20 @@ class EntryGate:
                 result.status = "entered"
                 result.tapped = False
                 result.detail = "dry run: would tap entry button"
+                return result
+            if self.ticket_reader is None:
+                result.status = "tap_failed"
+                result.detail = "ticket precheck unavailable; entry tap refused"
+                return result
+            try:
+                ticket = self.ticket_reader()
+            except Exception as exc:  # noqa: BLE001 - fail closed before entry tap
+                result.status = "tap_failed"
+                result.detail = f"ticket precheck failed; entry tap refused: {exc}"
+                return result
+            if ticket is None or not ticket.known or ticket.count is None or ticket.count <= 0:
+                result.status = "tap_failed"
+                result.detail = "ticket count unknown or zero; entry tap refused"
                 return result
             self.controller.tap(point.x, point.y)
             result.tapped = True

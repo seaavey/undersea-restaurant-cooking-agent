@@ -284,14 +284,21 @@ class ActionExecutor:
 
     def _action_region(self, action: Action, obs_view: dict[str, Any] | None) -> Box | None:
         view = obs_view or {}
-        if action.customer:
-            for c in view.get("customers", []):
-                if c.get("id") == action.customer and c.get("box"):
-                    return Box.from_any(c["box"])
-        if action.station:
-            for st in view.get("stations", []):
-                if st.get("id") == action.station and st.get("box"):
-                    return Box.from_any(st["box"])
+        if action.type in {"START_COOKING", "COLLECT_READY_ITEM"} and action.station:
+            for station in view.get("stations", []):
+                if station.get("id") == action.station and station.get("box"):
+                    return Box.from_any(station["box"])
+            return None
+        if action.type == "SERVE_CUSTOMER" and action.customer:
+            for customer in view.get("customers", []):
+                if customer.get("id") == action.customer and customer.get("box"):
+                    return Box.from_any(customer["box"])
+            return None
+        if action.type == "SELECT_INGREDIENT" and action.item:
+            key = f"ingredient:{action.item}"
+            return self.profile.rois.get(key)
+        if action.type == "ASSEMBLE_ORDER":
+            return self.profile.rois.get("assembly")
         return None
 
     def _region_diff(self, png_a: bytes, png_b: bytes, box: Box) -> float:

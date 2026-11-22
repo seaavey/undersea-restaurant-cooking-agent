@@ -161,6 +161,52 @@ def test_swipe_shelf_succeeds_only_when_inventory_region_changes():
     assert result.changed is True
 
 
+def test_start_cooking_verifies_station_region_not_customer_region(monkeypatch):
+    import core.action_executor as module
+    from core.types import Box
+
+    executor = ActionExecutor(FakeController(), UnexpectedCapture(), LayoutProfile())
+    action = Action("START_COOKING", customer="c1", station="grill", item="burger")
+    obs = {
+        "customers": [{"id": "c1", "box": Box(1, 1, 20, 20).as_dict()}],
+        "stations": [{"id": "grill", "box": Box(60, 60, 25, 25).as_dict()}],
+    }
+    before = SimpleNamespace(png=b"before")
+    after = SimpleNamespace(png=b"after")
+    monkeypatch.setattr(module, "diff_score", lambda *args: 50.0)
+    verified_regions = []
+    def region_diff(_self, png_a, png_b, box):
+        verified_regions.append(box)
+        return 0.0
+    monkeypatch.setattr(ActionExecutor, "_region_diff", region_diff)
+    ok, changed, note = executor._verify(action, obs, before, after)
+    assert ok is False
+    assert changed is True
+    assert verified_regions == [Box(60, 60, 25, 25)]
+    assert "target region unchanged" in note
+
+
+def test_collect_ready_item_verifies_station_region():
+    from core.types import Box
+
+    executor = ActionExecutor(FakeController(), UnexpectedCapture(), LayoutProfile())
+    action = Action("COLLECT_READY_ITEM", customer="c1", station="oven_2", item="pizza")
+    obs = {
+        "customers": [{"id": "c1", "box": Box(1, 1, 20, 20).as_dict()}],
+        "stations": [{"id": "oven_2", "box": Box(70, 50, 30, 25).as_dict()}],
+    }
+    assert executor._action_region(action, obs) == Box(70, 50, 30, 25)
+
+
+def test_select_and_assemble_use_calibrated_rois_only():
+    from core.types import Box
+
+    rois = {"ingredient:burger": Box(5, 5, 20, 20), "assembly": Box(30, 30, 20, 20)}
+    executor = ActionExecutor(FakeController(), UnexpectedCapture(), LayoutProfile(rois=rois))
+    assert executor._action_region(Action("SELECT_INGREDIENT", item="burger"), {}) == rois["ingredient:burger"]
+    assert executor._action_region(Action("ASSEMBLE_ORDER", item="burger"), {}) == rois["assembly"]
+
+
 def test_unknown_target_region_does_not_turn_whole_screen_change_into_success(monkeypatch):
     import core.action_executor as module
 

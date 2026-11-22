@@ -47,6 +47,7 @@ from core.recorder import Recorder, prune_recordings
 from core.screen_capture import AdbCapture
 from core.shop_state import ShopState
 from core.state_machine import CookingAgent, State
+from core.ticket_guard import TicketGuard
 from core.vision_engine import TemplateLibrary, VisionEngine
 
 
@@ -231,7 +232,8 @@ class Runner:
                                        "forbidden_check": lambda x, y, w, h: bool(
                                            profile.forbidden and profile.is_forbidden(x, y, w, h)),
                                    },
-                                   logger=lambda k, e: self.logger.info("ENTRY %s", e))
+                                   logger=lambda k, e: self.logger.info("ENTRY %s", e),
+                                   ticket_reader=TicketGuard(adb=controller).read_ticket)
             self.logger.info("entry gate armed with templates: %s",
                              cfg.get("runtime.entry_templates"))
 

@@ -17,6 +17,7 @@ import pytest
 
 from core.entry_gate import EntryGate
 from core.screen_capture import diff_score, image_size
+from core.ticket_guard import TicketReading
 from core.types import FrameRecord, Point
 from core.vision_engine import TemplateLibrary, VisionEngine
 
@@ -82,7 +83,8 @@ def test_entry_gate_taps_mulai_and_confirms(tmp_path):
     inside = (FIXTURES / "minigame_sim.png").read_bytes()
     ctrl = FakeController()
     cap = FakeCapture([lobby, inside])
-    gate = EntryGate(eng, ctrl, cap, config={"entry_post_tap_wait": 0.0})
+    gate = EntryGate(eng, ctrl, cap, config={"entry_post_tap_wait": 0.0},
+                     ticket_reader=lambda: TicketReading(1, 0.9))
     result = gate.enter()
     assert result.status == "entered"
     assert result.tapped
@@ -96,9 +98,49 @@ def test_entry_gate_dry_run_never_taps(tmp_path):
     eng = VisionEngine(_library(tmp_path), defaults={"use_grayscale": True})
     lobby = (FIXTURES / "lobby_01.png").read_bytes()
     ctrl = FakeController()
-    gate = EntryGate(eng, ctrl, FakeCapture([lobby]), config={"entry_post_tap_wait": 0.0})
+    gate = EntryGate(eng, ctrl, FakeCapture([lobby]), config={"entry_post_tap_wait": 0.0},
+                     ticket_reader=lambda: (_ for _ in ()).throw(AssertionError("dry-run must not read tickets")))
     result = gate.enter(dry_run=True)
     assert result.status == "entered" and not result.tapped
+    assert ctrl.taps == []
+
+
+def test_entry_gate_refuses_missing_ticket_precheck(tmp_path):
+    eng = VisionEngine(_library(tmp_path), defaults={"use_grayscale": True})
+    lobby = (FIXTURES / "lobby_01.png").read_bytes()
+    ctrl = FakeController()
+    gate = EntryGate(eng, ctrl, FakeCapture([lobby]), config={"entry_post_tap_wait": 0.0})
+    result = gate.enter()
+    assert result.status == "tap_failed"
+    assert "precheck unavailable" in result.detail
+    assert ctrl.taps == []
+
+
+@pytest.mark.parametrize("reading", [TicketReading(None, 0.0), TicketReading(0, 0.9), None])
+def test_entry_gate_refuses_unknown_or_zero_ticket(tmp_path, reading):
+    eng = VisionEngine(_library(tmp_path), defaults={"use_grayscale": True})
+    lobby = (FIXTURES / "lobby_01.png").read_bytes()
+    ctrl = FakeController()
+    gate = EntryGate(eng, ctrl, FakeCapture([lobby]),
+                     config={"entry_post_tap_wait": 0.0},
+                     ticket_reader=lambda: reading)
+    result = gate.enter()
+    assert result.status == "tap_failed"
+    assert "unknown or zero" in result.detail
+    assert ctrl.taps == []
+
+
+def test_entry_gate_refuses_ticket_read_error(tmp_path):
+    eng = VisionEngine(_library(tmp_path), defaults={"use_grayscale": True})
+    lobby = (FIXTURES / "lobby_01.png").read_bytes()
+    ctrl = FakeController()
+    def fail_read():
+        raise RuntimeError("read failed")
+    gate = EntryGate(eng, ctrl, FakeCapture([lobby]),
+                     config={"entry_post_tap_wait": 0.0}, ticket_reader=fail_read)
+    result = gate.enter()
+    assert result.status == "tap_failed"
+    assert "ticket precheck failed" in result.detail
     assert ctrl.taps == []
 
 
