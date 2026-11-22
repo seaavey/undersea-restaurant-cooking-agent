@@ -1,0 +1,21 @@
+{
+  "name": "hud:digit_0",
+  "digit": "0",
+  "source_image": "logs/capture/navigator/play09_state.png",
+  "source_box": {
+    "x": 1140,
+    "y": 24,
+    "w": 14,
+    "h": 19
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "threshold": 0.7,
+  "scales": [
+    1.0
+  ],
+  "grayscale": true,
+  "note": "held-out non-ticket HUD glyph (coins 790)"
+}

@@ -1,0 +1,21 @@
+{
+  "name": "hud:ticket_icon",
+  "source_image": "tests/fixtures/real/lobby_01.png",
+  "source_box": {
+    "x": 1338,
+    "y": 10,
+    "w": 42,
+    "h": 46
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "threshold": 0.85,
+  "scales": [
+    1.0
+  ],
+  "max_instances": 1,
+  "grayscale": true,
+  "note": "Top-right HUD ticket icon on Undersea Restaurant entry page."
+}

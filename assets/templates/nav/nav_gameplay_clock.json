@@ -1,0 +1,21 @@
+{
+  "name": "nav:gameplay_clock",
+  "source_image": "logs/recordings/rec-20261122-124750/frames/000011.png",
+  "source_box": {
+    "x": 661,
+    "y": 3,
+    "w": 52,
+    "h": 52
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "note": "Session clock badge, top-centre. Present only inside the minigame.",
+  "threshold": 0.8,
+  "scales": [
+    1.0
+  ],
+  "max_instances": 2,
+  "grayscale": true
+}

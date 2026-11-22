@@ -1,0 +1,27 @@
+{
+  "name": "nav:event",
+  "source_image": "logs/capture/navigator/t05_close4.png",
+  "source_box": {
+    "x": 70,
+    "y": 300,
+    "w": 78,
+    "h": 88
+  },
+  "allowed_region": {
+    "x": 65,
+    "y": 150,
+    "w": 90,
+    "h": 260
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "note": "Main-lobby left rail: Event flag icon + label. Absent on Undersea page.",
+  "threshold": 0.8,
+  "scales": [
+    1.0
+  ],
+  "max_instances": 1,
+  "grayscale": true
+}

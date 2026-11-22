@@ -1,0 +1,21 @@
+{
+  "name": "hud:digit_5",
+  "digit": "5",
+  "source_image": "logs/recordings/rec-20261122-124750/frames/000037.png",
+  "source_box": {
+    "x": 1140,
+    "y": 24,
+    "w": 13,
+    "h": 19
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "threshold": 0.7,
+  "scales": [
+    1.0
+  ],
+  "grayscale": true,
+  "note": "held-out non-ticket HUD glyph (coins 725)"
+}

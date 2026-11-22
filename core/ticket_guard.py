@@ -32,6 +32,14 @@ from .screen_capture import decode_png
 from .types import Box, Point
 
 DEFAULT_BUTTON = Box(1257, 602, 276, 92)      # measured on the lobby screenshot
+HUD_BASE_SIZE = (1612, 720)
+HUD_ICON_SEARCH = Box(1320, 0, 90, 70)
+HUD_ICON_BOX = Box(1338, 10, 42, 46)
+HUD_DIGITS_BOX = Box(1378, 20, 67, 26)
+HUD_ICON_THRESHOLD = 0.85
+HUD_ICON_MIN_BRIGHTNESS = 75.0
+HUD_DIGIT_THRESHOLD = 0.70
+HUD_DIGITS_DIR = Path(__file__).resolve().parents[1] / "assets" / "templates" / "hud_digits"
 
 
 @dataclass
@@ -40,6 +48,8 @@ class TicketReading:
     confidence: float
     digit_box: Box | None = None
     raw_digit: bytes | None = None
+    source: str = "unknown"
+    round_cost: int | None = None
 
     @property
     def known(self) -> bool:
@@ -47,7 +57,8 @@ class TicketReading:
 
     def as_dict(self) -> dict[str, Any]:
         return {"count": self.count, "confidence": round(self.confidence, 3),
-                "digit_box": self.digit_box.as_dict() if self.digit_box else None}
+                "digit_box": self.digit_box.as_dict() if self.digit_box else None,
+                "source": self.source, "round_cost": self.round_cost}
 
 
 @dataclass
@@ -117,56 +128,149 @@ class TicketGuard:
                            timeout=20, check=False)
 
     # --------------------------------------------------------------- tickets
-    def read_ticket(self) -> TicketReading:
-        """Read the digit next to the ticket icon on the Mulai button.
+    @classmethod
+    def read_ticket_from_image(cls, img: np.ndarray | None,
+                               hud_dir: Path | None = None) -> TicketReading:
+        """Read the multi-digit ticket balance from the top-right HUD.
 
-        Returns `TicketReading(None, 0.0)` (never raises) when the button region
-        is not on screen: the lobby is rendered landscape, so on the launcher,
-        a portrait frame, or a transition screen the crop is empty and there is
-        simply no ticket to read.
+        Gated by the top-right ticket icon correlation AND un-dimmed brightness
+        so modal overlays (e.g. friend-invite popups that dim the entry page)
+        and non-entry screens return ``TicketReading(None, 0.0)`` fail-closed.
+        """
+        if img is None or img.ndim < 2:
+            return TicketReading(None, 0.0, source="none")
+        h_img, w_img = img.shape[:2]
+        if w_img <= h_img or w_img < 320 or h_img < 200:
+            return TicketReading(None, 0.0, source="none")
+
+        lib_dir = Path(hud_dir) if hud_dir is not None else HUD_DIGITS_DIR
+        icon_path = lib_dir / "ticket_icon.png"
+        icon_tpl = cv2.imread(str(icon_path), cv2.IMREAD_GRAYSCALE)
+        if icon_tpl is None:
+            return TicketReading(None, 0.0, source="missing_template")
+
+        sx = w_img / float(HUD_BASE_SIZE[0])
+        sy = h_img / float(HUD_BASE_SIZE[1])
+
+        def _scale(box: Box) -> Box:
+            return Box(
+                int(round(box.x * sx)),
+                int(round(box.y * sy)),
+                max(1, int(round(box.w * sx))),
+                max(1, int(round(box.h * sy))),
+            ).clip(w_img, h_img)
+
+        if w_img != HUD_BASE_SIZE[0] or h_img != HUD_BASE_SIZE[1]:
+            tw = max(4, int(round(icon_tpl.shape[1] * sx)))
+            th = max(4, int(round(icon_tpl.shape[0] * sy)))
+            icon_tpl = cv2.resize(icon_tpl, (tw, th), interpolation=cv2.INTER_AREA)
+
+        search_box = _scale(HUD_ICON_SEARCH)
+        if search_box.w < icon_tpl.shape[1] or search_box.h < icon_tpl.shape[0]:
+            return TicketReading(None, 0.0, source="none")
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        search_gray = gray[search_box.y:search_box.y2, search_box.x:search_box.x2]
+        res = cv2.matchTemplate(search_gray, icon_tpl, cv2.TM_CCOEFF_NORMED)
+        _, icon_score, _, max_loc = cv2.minMaxLoc(res)
+        if float(icon_score) < HUD_ICON_THRESHOLD:
+            return TicketReading(None, 0.0, source="none")
+
+        ix, iy = max_loc
+        ih, iw = icon_tpl.shape[:2]
+        patch_mean = float(search_gray[iy:iy + ih, ix:ix + iw].mean())
+        if patch_mean < HUD_ICON_MIN_BRIGHTNESS:
+            return TicketReading(None, 0.0, source="dimmed")
+
+        digits_box = _scale(HUD_DIGITS_BOX)
+        if digits_box.is_empty():
+            return TicketReading(None, 0.0, source="none")
+
+        zone_gray = gray[digits_box.y:digits_box.y2, digits_box.x:digits_box.x2]
+        bright = (zone_gray > 180).astype(np.uint8) * 255
+        n, _, stats, _ = cv2.connectedComponentsWithStats(bright, 8)
+        min_w = max(2, int(round(3 * sx)))
+        max_w = max(min_w + 1, int(round(16 * sx)))
+        min_h = max(6, int(round(10 * sy)))
+        max_h = max(min_h + 1, int(round(22 * sy)))
+        min_area = max(8, int(round(15 * sx * sy)))
+
+        comps: list[tuple[int, int, int, int]] = []
+        for i in range(1, n):
+            cx, cy, cw, ch, area = (int(v) for v in stats[i])
+            if min_w <= cw <= max_w and min_h <= ch <= max_h and area >= min_area:
+                comps.append((cx, cy, cw, ch))
+            elif cw > max_w and min_h <= ch <= max_h and area >= min_area:
+                sub = zone_gray[cy:cy + ch, cx:cx + cw]
+                for thr in (195, 205, 215):
+                    sn, _, sstats, _ = cv2.connectedComponentsWithStats(
+                        (sub > thr).astype(np.uint8) * 255, 8
+                    )
+                    sub_comps: list[tuple[int, int, int, int]] = []
+                    for j in range(1, sn):
+                        scx, scy, scw, sch, sarea = (int(v) for v in sstats[j])
+                        if min_w <= scw <= max_w and min_h <= sch <= max_h and sarea >= min_area:
+                            sub_comps.append((cx + scx, cy + scy, scw, sch))
+                    if len(sub_comps) >= 2:
+                        comps.extend(sub_comps)
+                        break
+        if not comps:
+            return TicketReading(None, 0.0, source="none")
+        comps.sort(key=lambda c: c[0])
+
+        digit_tpls: dict[str, np.ndarray] = {}
+        for d in "0123456789":
+            tpl = cv2.imread(str(lib_dir / f"{d}.png"), cv2.IMREAD_GRAYSCALE)
+            if tpl is None:
+                return TicketReading(None, 0.0, source="missing_template")
+            digit_tpls[d] = cv2.resize(tpl, (24, 36), interpolation=cv2.INTER_CUBIC)
+
+        pad_x = max(1, int(round(2 * sx)))
+        pad_y = max(1, int(round(2 * sy)))
+        digits_chars: list[str] = []
+        scores: list[float] = []
+        boxes: list[Box] = []
+        for cx, cy, cw, ch in comps:
+            fx, fy = digits_box.x + cx, digits_box.y + cy
+            boxes.append(Box(fx, fy, cw, ch))
+            x0, y0 = max(0, fx - pad_x), max(0, fy - pad_y)
+            x1, y1 = min(w_img, fx + cw + pad_x), min(h_img, fy + ch + pad_y)
+            glyph = cv2.resize(gray[y0:y1, x0:x1], (24, 36), interpolation=cv2.INTER_CUBIC)
+            best_d = ""
+            best_s = -1.0
+            for d, tpl in digit_tpls.items():
+                score = float(cv2.matchTemplate(glyph, tpl, cv2.TM_CCOEFF_NORMED)[0, 0])
+                if score > best_s:
+                    best_s = score
+                    best_d = d
+            digits_chars.append(best_d)
+            scores.append(best_s)
+
+        union_box = Box.bounding(boxes)
+        min_conf = float(min(scores))
+        ok, buf = cv2.imencode(".png", img[union_box.y:union_box.y2, union_box.x:union_box.x2])
+        raw_bytes = buf.tobytes() if ok else None
+        if min_conf < HUD_DIGIT_THRESHOLD:
+            return TicketReading(None, min_conf, digit_box=union_box, raw_digit=raw_bytes,
+                                 source="low_conf")
+
+        return TicketReading(
+            count=int("".join(digits_chars)),
+            confidence=min_conf,
+            digit_box=union_box,
+            raw_digit=raw_bytes,
+            source="hud_balance",
+            round_cost=1,
+        )
+
+    def read_ticket(self) -> TicketReading:
+        """Read the top-right HUD ticket balance from the current device frame.
+
+        Returns ``TicketReading(None, 0.0)`` when the Undersea entry HUD is not
+        on screen (launcher, portrait frame, transition, or dimmed modal).
         """
         img = decode_png(self._screencap())
-        b = self.button_box
-        h_img, w_img = img.shape[:2]
-        if b.x2 > w_img or b.y2 > h_img:
-            return TicketReading(None, 0.0)
-        zone = img[b.y:b.y2, b.x + int(b.w * 0.60):b.x2]
-        if zone.size == 0:
-            return TicketReading(None, 0.0)
-        hsv = cv2.cvtColor(zone, cv2.COLOR_BGR2HSV)
-        # Measured: digit pixels are dark ORANGE-BROWN (V 113-175, S 180-255);
-        # the button face is V>200 and the icon's white highlight is S<80.
-        # Two masks because a lit digit can exceed the V cutoff; the icon is
-        # rejected afterwards by size + colour of its fill.
-        dark = (hsv[:, :, 2] < 150) & (hsv[:, :, 1] >= 140)
-        warm = (hsv[:, :, 2] < 200) & (hsv[:, :, 0] < 30) & (hsv[:, :, 1] >= 120)
-        mask = (dark | warm).astype(np.uint8) * 255
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
-        n, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
-        cands = []
-        for i in range(1, n):
-            x, y, w, h, area = (int(v) for v in stats[i])
-            if not (3 <= w <= 30 and 8 <= h <= 40 and area >= 12):
-                continue
-            if h > zone.shape[0] * 0.8:
-                continue
-            cands.append((x, y, w, h, area))
-        if not cands:
-            return TicketReading(None, 0.0)
-        cands.sort(key=lambda c: c[0])
-        x, y, w, h, area = cands[-1]
-        pad = 4
-        y0, x0 = max(0, y - pad), max(0, x - pad)
-        digit = zone[y0:min(zone.shape[0], y + h + pad), x0:min(zone.shape[1], x + w + pad)]
-        ok, buf = cv2.imencode(".png", digit)
-        reading = TicketReading(None, 0.3,
-                                digit_box=Box(b.x + int(b.w * 0.60) + x, b.y + y, w, h),
-                                raw_digit=buf.tobytes() if ok else None)
-        name, conf = self._identify_digit(digit)
-        if name is not None:
-            reading.count = int(name)
-            reading.confidence = conf
-        return reading
+        return self.read_ticket_from_image(img)
 
     @staticmethod
     def _digit_masks(img: np.ndarray) -> list[np.ndarray]:

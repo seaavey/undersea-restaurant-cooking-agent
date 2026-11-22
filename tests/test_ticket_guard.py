@@ -138,7 +138,8 @@ def test_ticket_read_after_force_stop_waits_for_lobby():
     slow = SlowLobbyAdb()
     guard = TicketGuard(adb=slow)
     reading = guard.wait_for_lobby(timeout=10.0, poll=0.05)
-    assert reading is not None and reading.count == 1
+    # lobby_01.png shows 49 tickets in the top-right HUD balance ('1' on Mulai is only the round cost).
+    assert reading is not None and reading.count == 49
 
 
 def test_wait_for_lobby_times_out_without_lying():

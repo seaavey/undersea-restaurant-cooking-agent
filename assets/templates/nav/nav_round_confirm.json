@@ -1,0 +1,21 @@
+{
+  "name": "nav:round_confirm",
+  "source_image": "logs/capture/navigator/play10_now.png",
+  "source_box": {
+    "x": 685,
+    "y": 576,
+    "w": 236,
+    "h": 54
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "note": "Yellow 'Konfirmasi' button on round-end 'Tagihan' clipboard. Measured 1.000 vs <=0.440 elsewhere.",
+  "threshold": 0.85,
+  "scales": [
+    1.0
+  ],
+  "max_instances": 1,
+  "grayscale": true
+}

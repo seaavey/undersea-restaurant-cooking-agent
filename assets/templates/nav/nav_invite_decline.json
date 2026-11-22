@@ -1,0 +1,21 @@
+{
+  "name": "nav:invite_decline",
+  "source_image": "logs/capture/navigator/20261122-182815/002_undersea_restaurant_TAP_MULAI.png",
+  "source_box": {
+    "x": 584,
+    "y": 464,
+    "w": 197,
+    "h": 44
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "note": "Cyan 'Tolak' button on friend invite modal ('Dari Saudara'). Measured 1.000 vs <=0.664 elsewhere.",
+  "threshold": 0.85,
+  "scales": [
+    1.0
+  ],
+  "max_instances": 1,
+  "grayscale": true
+}

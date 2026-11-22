@@ -1,0 +1,21 @@
+{
+  "name": "hud:digit_6",
+  "digit": "6",
+  "source_image": "tests/fixtures/real/lobby_01.png",
+  "source_box": {
+    "x": 1118,
+    "y": 24,
+    "w": 13,
+    "h": 19
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "threshold": 0.7,
+  "scales": [
+    1.0
+  ],
+  "grayscale": true,
+  "note": "held-out non-ticket HUD glyph (coins 660)"
+}
