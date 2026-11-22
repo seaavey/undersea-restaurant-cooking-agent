@@ -225,14 +225,16 @@ class Recommendation:
 
 def recommend_upgrade(state: ShopState, *, observed_concurrent_customers: int,
                       max_customers_ceiling: int | None = None,
-                      station_utilisation: dict[str, float] | None = None,
-                      cooking_throughput: float | None = None, now: float = 0.0) -> Recommendation:
+                      station_utilisation: dict[str, float] | None = None) -> Recommendation:
     """Return deterministic evidence status, not a purchase instruction."""
     field_value = state.max_customers
     if field_value is None or not field_value.usable():
         return Recommendation("evidence_blocked", "max_customers is missing or unverified",
                               blocked_by=("max_customers",))
     if observed_concurrent_customers >= int(field_value.value):
+        if max_customers_ceiling is not None and int(field_value.value) >= max_customers_ceiling:
+            return Recommendation("hold", "customer capacity is already at the verified ceiling",
+                                  field_value.confidence)
         return Recommendation("increase_customer_capacity", "observed customers reached verified capacity",
                               field_value.confidence)
     for station, utilisation in sorted((station_utilisation or {}).items()):
