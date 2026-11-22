@@ -1,0 +1,15 @@
+{
+  "name": "ui:main_lobby_event_nav",
+  "source_image": "initial.png",
+  "source_box": {
+    "x": 0,
+    "y": 260,
+    "w": 260,
+    "h": 170
+  },
+  "threshold": 0.98,
+  "scales": [
+    1.0
+  ],
+  "max_instances": 1
+}

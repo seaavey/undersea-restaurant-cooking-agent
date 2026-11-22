@@ -1,0 +1,15 @@
+{
+  "name": "ui:restaurant_hub",
+  "source_image": "restaurant_menu.png",
+  "source_box": {
+    "x": 670,
+    "y": 55,
+    "w": 420,
+    "h": 50
+  },
+  "threshold": 0.98,
+  "scales": [
+    1.0
+  ],
+  "max_instances": 1
+}
