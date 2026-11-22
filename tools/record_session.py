@@ -53,6 +53,22 @@ def video_frames(path: Path, fps: float, limit: int | None = None):
     cap.release()
 
 
+def video_timestamps(path: Path, fps: float) -> list[float]:
+    """Presentation timestamps (seconds) of the frames `video_frames` yields."""
+    import cv2
+
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        return []
+    src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    step = max(1, int(round(src_fps / max(fps, 0.1))))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+    if total <= 0:
+        return []
+    return [(idx / src_fps) for idx in range(0, total, step)]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Record gameplay frames for offline replay")
     ap.add_argument("--config", default="config.yaml")
@@ -71,15 +87,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.video:
         n = 0
-        for png in video_frames(Path(args.video), args.fps, int(args.seconds * args.fps)):
+        # Real capture timestamps: a 30 fps screen recording must not be stamped
+        # with the wall clock of the import, or every temporal measurement
+        # (bar movement, state change) becomes meaningless.
+        src_ts = video_timestamps(Path(args.video), args.fps)
+        for i, png in enumerate(video_frames(Path(args.video), args.fps, int(args.seconds * args.fps))):
             from core.types import FrameRecord
 
             from core.screen_capture import image_size
 
             w, h = image_size(png)
-            recorder.add_frame(FrameRecord(png=png, timestamp=time.time(), width=w, height=h,
+            ts = src_ts[i] if i < len(src_ts) else (float(i) / max(args.fps, 0.1))
+            recorder.add_frame(FrameRecord(png=png, timestamp=ts, width=w, height=h,
                                            source="video"))
             n += 1
+        recorder.meta["source_video"] = {"path": str(args.video), "sampled_fps": args.fps,
+                                         "timestamps": "video presentation time, seconds"}
         path = recorder.close()
         print(f"saved {n} frames -> {path}")
         return 0
