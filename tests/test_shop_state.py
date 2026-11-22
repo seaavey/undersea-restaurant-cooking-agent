@@ -127,3 +127,12 @@ def test_legacy_speed_file_without_confidence_remains_loadable():
     }))
     assert updated.speed_deltas == {"burger": -2.0}
     assert updated.speed_delta_confidence == {"burger": 0.9}
+
+
+def test_customer_upgrade_recommendation_respects_verified_ceiling():
+    state = ShopState().apply(ShopObservation(fields={"max_customers": observed(3)}))
+    at_ceiling = recommend_upgrade(state, observed_concurrent_customers=3, max_customers_ceiling=3)
+    assert at_ceiling.action == "hold"
+    assert "ceiling" in at_ceiling.reason
+    below_ceiling = recommend_upgrade(state, observed_concurrent_customers=3, max_customers_ceiling=4)
+    assert below_ceiling.action == "increase_customer_capacity"
