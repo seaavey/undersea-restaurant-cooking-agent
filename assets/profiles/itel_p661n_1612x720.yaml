@@ -18,16 +18,19 @@ base_height: 720
 orientation: landscape
 notes: "Deadline meter calibrated from real frames. Interaction points still uncalibrated."
 rois:
+  # Productive band measured on real 1612x720 frames (rec-20261122-122153 /
+  # -122739): order cards span x=686..1236, icons sit at y=133..241. Older
+  # values started at x=890 and clipped the leftmost customer's card.
   orders:
-    x: 890
-    y: 60
-    w: 370
-    h: 280
+    x: 660
+    y: 90
+    w: 600
+    h: 190
   customers:
     x: 470
     y: 80
-    w: 1200
-    h: 260
+    w: 860
+    h: 230
   # top-centre countdown banner (clock icon + green/dark bar + digits)
   timer:
     x: 615

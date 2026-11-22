@@ -36,6 +36,11 @@ def canonical_item(name: str) -> str:
     fallback for the Undersea Restaurant menu.
     """
     key = name.strip().lower()
+    # Order templates harvested from different menu scroll positions carry a
+    # `_row2` suffix (`fries_row2`, `chicken_row2`). That suffix is an artefact
+    # of harvesting, never a different dish: a real card draws plain `fries`.
+    if key.endswith("_row2"):
+        key = key[: -len("_row2")]
     for canon, aliases in BUILTIN_ALIASES.items():
         if key == canon or key in aliases:
             return canon
@@ -231,6 +236,9 @@ class OrderDetector:
         best_idx: int | None = None
         best_cost = float("inf")
         inside: list[tuple[float, int, Detection]] = []
+        neighbour_food = {
+            (_strip(d.label, ORDER_PREFIX) or "").lower() for d in all_orders if d.box is not None
+        }
         for idx, det in enumerate(all_orders):
             if det.box is None or idx in used:
                 continue
@@ -242,9 +250,19 @@ class OrderDetector:
                 cx, cy = det.box.center.x, det.box.center.y
                 dx = abs(ox - cx)
                 dy = oy - cy  # positive == bubble ABOVE the card
-                if dx > order_box.w * 0.75 or not (0 <= dy <= order_box.h * 4.0):
+                # `dx > w` (not 0.75w): one card spans two customers, so an icon
+                # anchored in the neighbouring customer's column still belongs to
+                # this card when it sits in the card's y-band.
+                if dx > order_box.w or not (-order_box.h * 0.5 <= dy <= order_box.h * 4.0):
                     continue
-                cost = (dx / max(1.0, order_box.w)) + dy / max(1.0, order_box.h)
+                food = (_strip(det.label, ORDER_PREFIX) or "").lower()
+                same_dish_right = food in neighbour_food and det.box.center.x >= ox
+                if same_dish_right and not _same_card_box(order_box, det.box):
+                    # the same dish is already claimed to the right: a second
+                    # identical icon there is the same dish detected twice, not
+                    # a second order.
+                    continue
+                cost = (dx / max(1.0, order_box.w)) + abs(dy) / max(1.0, order_box.h)
             if cost < best_cost:
                 best, best_idx, best_cost = det, idx, cost
         if best is None:
@@ -311,12 +329,17 @@ class OrderDetector:
         customer_hits = _dedupe(customer_hits, center_frac=0.45)
         station_hits = _dedupe(station_hits, center_frac=0.45)
         order_hits = _dedupe(order_hits, center_frac=0.45)
+        # One dish can match several templates: `fries` and `fries_row2` are the
+        # same illustration harvested twice, and `pizza` is a strict crop of what
+        # `pizza_raw` also matches. `max_dy` must stay generous: on real frames
+        # two stacked icons on one card differ by ~54 px in height, and `order:icecream`
+        # reaches ~70 px tall once its cone is included.
+        order_hits = _dedupe_same_food(order_hits, max_dx=16, max_dy=1 << 20)
         obs.raw_detections = customer_hits + order_hits + station_hits + inventory_hits
 
         # ---- customers
         confirmed_customers = _dedupe(self.tracker.update("customers", customer_hits), center_frac=0.45)
         used_orders: set[int] = set()
-        # left-to-right so icon-to-card assignment is deterministic
         for det in sorted(confirmed_customers, key=lambda d: (d.box.x if d.box else 0)):
             if det.box is None or det.confidence < self.confidence_threshold:
                 continue
@@ -340,23 +363,66 @@ class OrderDetector:
                 obs.warnings.append(f"{cid}: order confidence {order_conf:.2f} below gate")
 
         # Orders without a customer card (e.g. bubble-only layout) still surface.
-        if not obs.customers and order_hits:
-            for det in order_hits:
-                if det.box is None or det.confidence < self.order_threshold:
-                    continue
-                if not det.label.startswith(ORDER_PREFIX):
-                    continue
-                food = _strip(det.label, ORDER_PREFIX)
-                obs.customers.append(OrderSlot(
-                    id=self._stable_id(det.box),
-                    order_box=det.box,
-                    tap_point=det.point or det.box.center,
-                    items=[OrderItem(food=canonical_item(food),
-                                     quantity=int(det.extra.get("quantity", 1)))],
-                    confidence=det.confidence,
-                    order_confidence=det.confidence,
-                ))
+        confirmed_orders = [d for d in order_hits
+                            if d.box is not None and d.confidence >= self.order_threshold
+                            and d.label.startswith(ORDER_PREFIX)]
+        if not obs.customers and confirmed_orders:
+            # One card can ask for several dishes: hits stacked in the same
+            # column (same card) are folded into one slot, not one slot each.
+            groups: list[list[Detection]] = []
+            for det in sorted(confirmed_orders, key=lambda d: (d.box.x if d.box else 0,
+                                                               d.box.y if d.box else 0)):
+                for group in groups:
+                    if any(_same_card(g, det) for g in group):
+                        group.append(det)
+                        break
+                else:
+                    groups.append([det])
+            for group in groups:
+                group.sort(key=lambda d: d.box.y)
+                items: list[OrderItem] = []
+                for det in group:
+                    food = canonical_item(_strip(det.label, ORDER_PREFIX))
+                    if any(i.food == food for i in items):
+                        continue
+                    items.append(OrderItem(food=food,
+                                           quantity=int(det.extra.get("quantity", 1))))
+                top = group[0].box
+                assert top is not None
+                slot = OrderSlot(
+                    id=self._stable_id(top),
+                    order_box=top,
+                    tap_point=group[0].point or top.center,
+                    items=items,
+                    confidence=max(d.confidence for d in group),
+                    order_confidence=max(d.confidence for d in group),
+                )
+                obs.customers.append(slot)
                 obs.warnings.append("no customer:* template; using order bubble as customer anchor")
+
+        # Nothing above the gate may vanish without a trace. An icon that was
+        # detected confidently but never landed on a customer card means the
+        # card geometry or the thresholds are wrong, and a human must see it.
+        claimed_boxes = [c.order_box for c in obs.customers]
+        for det in confirmed_orders:
+            if det.box is None:
+                continue
+            if any(box is not None and _iou_simple(box, det.box) > 0.3 for box in claimed_boxes):
+                continue
+            obs.warnings.append(
+                f"orphan order icon {det.label} at ({det.box.x},{det.box.y}) "
+                f"conf {det.confidence:.2f} belongs to no card")
+        # Below the gate the icon is neither an order nor silence: report how
+        # much confidence was thrown away so thresholds can be judged later.
+        near_misses = [d for d in order_hits
+                       if d.box is not None and self.order_threshold * 0.85 <= d.confidence
+                       < self.order_threshold and d.label.startswith(ORDER_PREFIX)]
+        for det in near_misses:
+            box = det.box
+            assert box is not None
+            obs.warnings.append(
+                f"order icon {det.label} at ({box.x},{box.y}) "
+                f"conf {det.confidence:.2f} below gate {self.order_threshold:.2f}")
 
         # ---- stations
         for det in station_hits:
@@ -406,13 +472,14 @@ class OrderDetector:
             obs.warnings.append(f"ingredient shortage banner: {', '.join(obs.shortages)}")
 
         # ---- inventory / ready items
-        obs.inventory = sorted({d.label.split(INGREDIENT_PREFIX, 1)[1] for d in inventory_hits
+        obs.inventory = sorted({canonical_item(d.label.split(INGREDIENT_PREFIX, 1)[1]) for d in inventory_hits
                                 if d.confidence >= self.confidence_threshold})
-        station_products = {s.product for s in obs.stations if s.product}
+        station_products = {canonical_item(s.product) for s in obs.stations if s.product}
         outside = [d for d in self.engine.detect_any(img, self._names_with_prefix(PRODUCT_PREFIX))
                    if d.confidence >= self.confidence_threshold
                    and not any(s.box and d.box and _iou_simple(s.box, d.box) > 0.4 for s in obs.stations)]
-        obs.ready_items = sorted(station_products | {_strip(d.label, PRODUCT_PREFIX) for d in outside})
+        obs.ready_items = sorted(station_products | {canonical_item(_strip(d.label, PRODUCT_PREFIX))
+                                                      for d in outside})
 
         # ---- timer (only if a bar ROI exists)
         if not timer_roi.is_empty() and not self._is_full(timer_roi):
@@ -504,6 +571,70 @@ def _outside(outer: Box, inner: Box) -> Box:
     if inner.x <= outer.x:
         return outer
     return Box(outer.x, outer.y, inner.x - outer.x, outer.h)
+
+
+def _center_x(det: Detection) -> float:
+    return det.box.center.x if det.box is not None else -1e9
+
+
+def _same_card(a: Detection, b: Detection) -> bool:
+    """True when two order icons are drawn on the same customer card.
+
+    Two layouts exist: one card can carry several stacked icons (real frames:
+    cards are ~247 px wide, icons share a column and sit ~60 px apart), and a
+    bubble-only layout draws one icon per customer in a strict left-to-right row
+    (synthetic frames: 210 px apart, same y, small icons). Same column, or same
+    row within one card width, means same card — never a neighbour's card.
+    """
+    if a.box is None or b.box is None:
+        return False
+    return _same_card_box(a.box, b.box)
+
+
+def _same_card_box(a: Box, b: Box) -> bool:
+    same_col = abs(a.center.x - b.center.x) <= 24
+    same_row = abs(a.center.y - b.center.y) <= max(12, 0.3 * min(a.h, b.h)) \
+        and abs(a.center.x - b.center.x) <= max_card_width(a, b)
+    return same_col or same_row
+
+
+def max_card_width(*boxes: Box) -> float:
+    """Widest plausible single card implied by the icons themselves (>= 140 px)."""
+    return max([140.0] + [2.5 * b.w for b in boxes])
+
+
+def _dedupe_same_food(detections: list[Detection], max_dx: int = 80, max_dy: int = 20,
+                      max_dy_frac: float = 0.45) -> list[Detection]:
+    """Collapse hits that describe the *same dish* on the same card row.
+
+    A dish can be matched by more than one template (`fries`/`fries_row2` are the
+    same illustration harvested from two menu scroll positions; `pizza` is a crop
+    of `pizza_raw`). Without this, one icon on one card becomes two orders.
+    Hits are grouped by `canonical_item` and only merged when both the box
+    centres and the box edges line up, so genuinely different dishes — even
+    stacked rows on the same card — are never collapsed.
+    """
+    kept: list[Detection] = []
+    for det in sorted(detections, key=lambda d: d.confidence, reverse=True):
+        if det.box is None:
+            kept.append(det)
+            continue
+        food = canonical_item(_strip(det.label, ORDER_PREFIX))
+        twin = None
+        for prev in kept:
+            if prev.box is None or canonical_item(_strip(prev.label, ORDER_PREFIX)) != food:
+                continue
+            dx = abs(prev.box.center.x - det.box.center.x)
+            dy = abs(prev.box.center.y - det.box.center.y)
+            dw = abs(prev.box.w - det.box.w)
+            dh = abs(prev.box.h - det.box.h)
+            if dx <= max_dx and dy <= max(max_dy, max_dy_frac * min(prev.box.h, det.box.h)) \
+                    and dw <= max_dx and dh <= max_dy:
+                twin = prev
+                break
+        if twin is None:
+            kept.append(det)
+    return kept
 
 
 def _dedupe(detections: list[Detection], center_frac: float = 0.45) -> list[Detection]:
