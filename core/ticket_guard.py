@@ -333,7 +333,7 @@ class TicketGuard:
     def start_bounded(self, body: Callable[..., Any], max_seconds: float = 23.0,
                       entry_timeout: float = 6.0,
                       await_lobby: float = 0.0) -> BoundedSession:
-        """Tap Mulai, run `body(deadline=monotonic_deadline)`, then force-stop.
+        """Tap Mulai, run `body(deadline=monotonic_deadline)`, then attempt a permitted stop.
 
         `max_seconds` is a hard wall-clock budget measured from the tap and it
         is enforced twice:
@@ -383,14 +383,22 @@ class TicketGuard:
         killed = False
         watchdog_fired = False
 
+        def _attempt_stop(reason: str) -> None:
+            nonlocal killed
+            try:
+                killed = self.force_stop()
+            except Exception as exc:  # the status must never claim an unsuccessful stop
+                events.append(f"{reason} failed: {exc}")
+            else:
+                events.append(f"{reason}: {'command sent' if killed else 'refused'}")
+
         def _watchdog() -> None:
             nonlocal watchdog_fired
             if self._stop_event.wait(max(0.0, deadline - time.monotonic())):
                 return                  # body finished, nothing to kill
             watchdog_fired = True
-            events.append(f"watchdog force-stop at {time.monotonic() - t_tap:.1f}s")
-            self.log(f"watchdog: body still running at {max_seconds}s - killing")
-            self.force_stop()
+            self.log(f"watchdog: body still running at {max_seconds}s - requesting stop")
+            _attempt_stop(f"watchdog force-stop at {time.monotonic() - t_tap:.1f}s")
 
         # One event shared by the watchdog and the worker teardown. Creating a
         # fresh one here also means a reused guard cannot carry a stale "done".
@@ -415,16 +423,13 @@ class TicketGuard:
         if hung:
             events.append("body still running at deadline; abandoned")
             self.log("body exceeded the budget - killing the app under it")
-        # Whatever happened in the body, the app dies. This is the ticket rule.
-        # A hung body must not tell the watchdog to stand down: that is the one
-        # case the watchdog exists for.
+        # Stop is best-effort and subject to the explicit kill policy. A hung
+        # body must not tell the watchdog to stand down.
         if not hung:
             self._stop_event.set()      # body finished on its own
         watchdog.join(timeout=25)
         if not watchdog_fired:
-            self.force_stop()
-            events.append(f"force-stop after {body_seconds:.1f}s of body work")
-        killed = True
+            _attempt_stop(f"force-stop after {body_seconds:.1f}s of body work")
         body_result = body_box.get("result")
         body_error = body_box.get("error")
         if body_error is not None:

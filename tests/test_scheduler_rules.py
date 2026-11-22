@@ -287,3 +287,14 @@ def test_observed_customers_beyond_shop_capacity_is_flagged():
     p.apply_constraints(type("C", (), {"max_customers": 1})())
     p.plan(obs([customer("c1"), customer("c2")], []), WorldState(), now=0.0)
     assert p.capacity_mismatch == 1
+
+
+def test_ready_food_never_matches_a_longer_unknown_prefix():
+    planner = Planner(book(recipe("fries", stations=("fryer",))))
+    observation = obs([customer("c1", [("fries", 1)])])
+    observation.ready_items = ["fries_row2", "fries_burnt"]
+    assert decide(planner, observation).type == "WAIT"
+    observation.ready_items = ["french_fries"]  # known canonical alias
+    action = decide(planner, observation)
+    assert action.type == "SERVE_CUSTOMER" and action.item == "fries"
+

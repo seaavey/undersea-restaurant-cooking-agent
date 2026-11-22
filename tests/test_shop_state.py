@@ -136,3 +136,12 @@ def test_customer_upgrade_recommendation_respects_verified_ceiling():
     assert "ceiling" in at_ceiling.reason
     below_ceiling = recommend_upgrade(state, observed_concurrent_customers=3, max_customers_ceiling=4)
     assert below_ceiling.action == "increase_customer_capacity"
+
+
+def test_shop_state_load_rejects_non_object_and_invalid_field_types(tmp_path):
+    path = tmp_path / "shop.json"
+    for payload in ("[]", "null", "42", '"text"', '{"station_capacity":[]}',
+                    '{"round_seconds":{"confidence":"invalid"}}'):
+        path.write_text(payload, encoding="utf-8")
+        assert ShopState.load(path) == ShopState(), payload
+

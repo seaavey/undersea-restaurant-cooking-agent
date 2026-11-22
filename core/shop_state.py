@@ -119,7 +119,12 @@ class ShopState:
             data = json.loads(p.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return cls()
-        return cls.from_dict(data)
+        if not isinstance(data, dict):
+            return cls()
+        try:
+            return cls.from_dict(data)
+        except (TypeError, ValueError, AttributeError):
+            return cls()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ShopState":

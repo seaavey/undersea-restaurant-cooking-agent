@@ -184,14 +184,15 @@ class ActionExecutor:
                 width, height = self.controller.screen_size()
             except Exception:
                 width, height = (0, 0)
-        if width and height:
-            try:
-                self.guard.check_point(point, width, height)
-            except GuardError as exc:
-                res = ExecutionResult(action=action, ok=False, changed=False, point=point,
-                                      duration=time.monotonic() - start, error=str(exc))
-                self.log.append(res)
-                return res
+        try:
+            if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+                raise GuardError("screen dimensions unavailable; gesture refused")
+            self.guard.check_point(point, width, height)
+        except GuardError as exc:
+            res = ExecutionResult(action=action, ok=False, changed=False, point=point,
+                                  duration=time.monotonic() - start, error=str(exc))
+            self.log.append(res)
+            return res
 
         if self._last and self._last[0] == point and \
                 (time.monotonic() - self._last[1]) < self.dedupe_window:
@@ -209,6 +210,7 @@ class ActionExecutor:
             if action.type == "SERVE_CUSTOMER" and self.serve_gesture == "drag":
                 source = self._serve_source(obs_view)
                 if source is not None:
+                    self.guard.check_point(source, width, height)
                     # Community evidence says finished food is dragged onto the
                     # customer; a tap is kept only as the documented fallback.
                     self.controller.drag(source.x, source.y, point.x, point.y,

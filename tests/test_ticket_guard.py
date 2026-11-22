@@ -182,3 +182,43 @@ def test_ticket_guard_kill_must_be_opted_in():
                                  entry_timeout=0.1, await_lobby=0.0)
     assert result.killed is True
     assert adb.kills, "kill_enabled=True must still be able to stop the app"
+
+
+def test_bounded_refused_stop_does_not_claim_killed():
+    adb = FakeAdb(lobby_after_kill=False)
+    guard = TicketGuard(adb=adb, kill_enabled=False)
+    result = guard.start_bounded(lambda deadline: "done", max_seconds=1.0,
+                                 entry_timeout=0.0, await_lobby=0.0)
+    assert result.killed is False
+    assert adb.kills == []
+    assert any("force-stop" in e and "refused" in e for e in result.events)
+
+
+def test_watchdog_refused_stop_does_not_claim_killed():
+    adb = FakeAdb(lobby_after_kill=False)
+    guard = TicketGuard(adb=adb, kill_enabled=False)
+    release = threading.Event()
+    try:
+        result = guard.start_bounded(lambda deadline: release.wait(2.0),
+                                     max_seconds=0.3, entry_timeout=0.0,
+                                     await_lobby=0.0)
+    finally:
+        release.set()
+    assert result.killed is False
+    assert adb.kills == []
+    assert any("watchdog force-stop" in e and "refused" in e for e in result.events)
+
+
+def test_failed_force_stop_is_not_reported_as_killed():
+    class BrokenStop(FakeAdb):
+        def shell(self, *args):
+            if args[:2] == ("am", "force-stop"):
+                raise RuntimeError("adb shell unavailable")
+            return super().shell(*args)
+
+    guard = TicketGuard(adb=BrokenStop(lobby_after_kill=False), kill_enabled=True)
+    result = guard.start_bounded(lambda deadline: "done", max_seconds=1.0,
+                                 entry_timeout=0.0, await_lobby=0.0)
+    assert result.killed is False
+    assert any("force-stop" in e and "failed" in e for e in result.events)
+

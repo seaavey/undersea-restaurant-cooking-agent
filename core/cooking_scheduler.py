@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .order_detector import GameObservation, OrderSlot, StationSlot
+from .order_detector import GameObservation, OrderSlot, StationSlot, canonical_item
 from .recipe_engine import Recipe, RecipeBook
 
 ACTION_TYPES = {
@@ -256,7 +256,7 @@ class Planner:
                     continue
                 if not self._food_available(entry.food):
                     continue
-                if entry.food in obs.ready_items or any(r.startswith(entry.food) for r in obs.ready_items):
+                if any(canonical_item(ready) == entry.food for ready in obs.ready_items):
                     key = f"SERVE_CUSTOMER:{customer.id}:{entry.food}"
                     if state.is_blocked(key, now):
                         continue
