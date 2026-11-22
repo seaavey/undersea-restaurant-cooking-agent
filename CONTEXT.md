@@ -199,10 +199,12 @@ use `timer_ratio` as seconds until this is measured.
 | `core/vision_engine.py`     | `TemplateLibrary`, multiscale matching, `measure_progress_station`, `TemporalTracker` |
 | `core/card_meter.py`        | `read_vertical_meter` (deadline meters), hue/BGR modes                                |
 | `core/countdown.py`         | `digit_countdown` (OCR-free digit matching), `ProgressDrain`                          |
-| `core/order_detector.py`    | customers, order cards, canonical dish keys, station states                           |
+| `core/order_detector.py`    | customers, order cards (multi-item + quantity), canonical dish keys, stations, shortage banners |
 | `core/recipe_engine.py`     | recipe schema, validation gate, execution plan                                        |
-| `core/cooking_scheduler.py` | deterministic priority scheduler                                                      |
-| `core/state_machine.py`     | loop: observe → decide → act → verify, recovery, metrics                              |
+| `core/cooking_scheduler.py` | deterministic priority scheduler: station compatibility, per-slot busy, capacity, shortages |
+| `core/shop_state.py`        | read-only ShopObservation → ShopState → CookConstraints; recommendations never buy    |
+| `core/action_verification.py` | semantic serve proof from order-card deltas (never a screen diff)                    |
+| `core/state_machine.py`     | loop: observe → decide → act → verify, recovery, metrics, serve confirmation          |
 | `core/decision_engine.py`   | action selection + Jev arbitration for ambiguous states                               |
 | `core/jev_client.py`        | provider A/B adapter, rate limit, cache, validation, fallback                         |
 | `core/action_executor.py`   | guarded tap/swipe, screen-change verification, dedupe                                 |
@@ -239,17 +241,29 @@ use `timer_ratio` as seconds until this is measured.
 - Deadline meter measurement on order cards.
 - Ticket-safe bounded sessions (watchdog, passive mode, no force-close).
 - Recording → ffmpeg extraction → behaviour tracking.
-- 64 tests green, including real-frame regression tests.
+- 162 tests green, including real-frame regression tests.
+- Multi-item order cards (`OrderItem` with quantity/remaining) and shortage detection.
+- Scheduler honours recipe→station compatibility, per-slot busy state, verified
+  station capacity, locked food and round length; repeated failures back off.
+- Serve is only counted when the customer's card actually changes (semantic
+  proof, `core/action_verification.py`) — a screen diff is never enough.
+- Shop intelligence is read-only and provenance-gated (`local_screenshot` only);
+  nothing is purchasable from code.
+- Detection is ~19x faster after fixing `detect_any(names=[])` (full-frame scan)
+  and pointing `vision.profile_path` at the measured profile:
+  1378 ms → 127 ms per frame on stored 1612x720 frames.
 
 ### Does not work yet
 
 | Gap                                                                          | Why it blocks                                                               |
 | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `assets/profiles/default.yaml` is UNCALIBRATED (`base_width: 0`, `rois: {}`) | full pipeline can't run; only the partial `itel_p661n_1612x720.yaml` exists |
+| `assets/profiles/default.yaml` is UNCALIBRATED (`base_width: 0`, `rois: {}`) | only the partial `itel_p661n_1612x720.yaml` exists; `vision.profile_path` now points at it |
 | No `station:*` templates                                                     | station detection returns 0 stations on live frames                         |
 | No countdown ROI (`timer:<station>` anchors)                                 | "almost ready" gating unproven                                              |
 | No validated recipe                                                          | scheduler refuses to cook                                                   |
-| No ingredient handling                                                       | game stops on "Bahan tidak tersedia"                                        |
+| No `shortage:*` template                                                     | the banner is modelled but cannot be detected yet                           |
+| No `product:*` template under a station                                       | `COLLECT_READY_ITEM` cannot fire on live frames                             |
+| No shop screenshot                                                           | `ShopState` is empty, so no constraints apply and no recommendation is possible |
 | Capture rate ~1.3 fps                                                        | too slow for reaction-driven play; needs scrcpy or `screenrecord` path      |
 | `timer_ratio` meaning                                                        | likely progress, not seconds                                                |
 | `--every N` extraction                                                       | `-vsync` removed in ffmpeg n9 → use `--fps`                                 |
@@ -355,3 +369,8 @@ python tools/track_behavior.py logs/capture/x.mp4 --every 3 --out logs/analysis/
 | `docs/wiki/08-testing.md`                | test layout, real-frame fixtures, fakes        |
 | `docs/wiki/09-roadmap-and-gaps.md`       | what to build next, in order                   |
 | `docs/wiki/10-glossary.md`               | Indonesian↔English UI terms                    |
+| `docs/wiki/11-2026-gameplay-knowledge.md`| evidence grades for 2026 gameplay claims      |
+| `docs/wiki/12-shop-and-upgrades.md`      | shop/upgrade research and its limits          |
+| `docs/wiki/13-shop-state.md`             | read-only ShopState → CookConstraints         |
+| `docs/wiki/14-serving-and-verification.md`| why a serve needs card proof                 |
+| `docs/wiki/15-performance-baseline.md`   | measured offline decode+detect benchmark      |
