@@ -9,10 +9,11 @@ from core.types import Point
 
 class FakeController:
     def __init__(self):
-        self.taps = []
-        self.drags = []
+        self.taps: list[tuple[int, int]] = []
+        self.drags: list[tuple] = []
+        self.swipes: list[tuple] = []
 
-    def screen_size(self):
+    def screen_size(self) -> tuple[int, int]:
         raise RuntimeError("no screen size")
 
     def tap(self, x, y):
@@ -53,6 +54,129 @@ def test_gesture_blocked_with_invalid_frame_dimensions():
     frame = SimpleNamespace(width=0, height=0, png=b"")
     result = _execute(ctrl, frame)
     assert "screen dimensions unavailable" in result.error
+
+
+def test_swipe_shelf_refuses_when_screen_dimensions_are_unknown():
+    from core.types import Box
+
+    controller = FakeController()
+    profile = LayoutProfile(rois={"inventory": Box(10, 10, 20, 20)})
+    executor = ActionExecutor(controller, UnexpectedCapture(), profile, config={"dry_run": False})
+    result = executor.swipe_shelf(5, 0)
+    assert result.ok is False
+    assert controller.swipes == []
+    assert "no screen size" in result.error
+
+
+def test_swipe_shelf_rejects_endpoint_outside_screen():
+    from core.types import Box
+
+    class Controller(FakeController):
+        def screen_size(self) -> tuple[int, int]:
+            return 100, 100
+        def swipe(self, *args):
+            self.swipes.append(args)
+
+    class Capture:
+        def capture(self):
+            raise AssertionError("out-of-bounds swipe must be refused before capture")
+
+    controller = Controller()
+    controller.swipes = []
+    profile = LayoutProfile(rois={"inventory": Box(10, 10, 20, 20)})
+    executor = ActionExecutor(controller, Capture(), profile, config={"dry_run": False})
+    result = executor.swipe_shelf(500, 0)
+    assert result.ok is False
+    assert controller.swipes == []
+
+
+def test_swipe_shelf_requires_inventory_region_change_to_succeed():
+    import numpy as np
+    from core.screen_capture import encode_png
+    from core.types import Box
+
+    class Controller(FakeController):
+        def screen_size(self) -> tuple[int, int]:
+            return 100, 100
+        def swipe(self, *args):
+            self.swipes.append(args)
+
+    class Capture:
+        def capture(self):
+            return SimpleNamespace(png=encode_png(np.zeros((100, 100, 3), dtype=np.uint8)))
+
+    controller = Controller()
+    controller.swipes = []
+    profile = LayoutProfile(rois={"inventory": Box(10, 10, 20, 20)})
+    executor = ActionExecutor(controller, Capture(), profile, config={"dry_run": False})
+    result = executor.swipe_shelf(5, 0)
+    assert len(controller.swipes) == 1
+    assert result.ok is False
+    assert "unchanged" in result.error
+
+
+def test_swipe_shelf_rejects_path_crossing_forbidden_region():
+    from core.types import Box
+
+    class Controller(FakeController):
+        def screen_size(self) -> tuple[int, int]:
+            return 100, 100
+        def swipe(self, *args):
+            self.swipes.append(args)
+
+    controller = Controller()
+    profile = LayoutProfile(rois={"inventory": Box(10, 50, 20, 20)},
+                            forbidden=[Box(35, 55, 10, 10)])
+    executor = ActionExecutor(controller, UnexpectedCapture(), profile, config={"dry_run": False})
+    result = executor.swipe_shelf(50, 0)
+    assert result.ok is False
+    assert controller.swipes == []
+    assert "forbidden" in result.error
+
+
+def test_swipe_shelf_succeeds_only_when_inventory_region_changes():
+    import numpy as np
+    from core.screen_capture import encode_png
+    from core.types import Box
+
+    class Controller(FakeController):
+        def screen_size(self) -> tuple[int, int]:
+            return 100, 100
+        def swipe(self, *args):
+            self.swipes.append(args)
+
+    class Capture:
+        def __init__(self):
+            self.frames = [np.zeros((100, 100, 3), dtype=np.uint8),
+                           np.zeros((100, 100, 3), dtype=np.uint8)]
+            self.frames[1][10:30, 10:30] = 255
+        def capture(self):
+            return SimpleNamespace(png=encode_png(self.frames.pop(0)))
+
+    controller = Controller()
+    profile = LayoutProfile(rois={"inventory": Box(10, 10, 20, 20)})
+    executor = ActionExecutor(controller, Capture(), profile, config={"dry_run": False})
+    result = executor.swipe_shelf(5, 0)
+    assert result.ok is True
+    assert result.changed is True
+
+
+def test_unknown_target_region_does_not_turn_whole_screen_change_into_success(monkeypatch):
+    import core.action_executor as module
+
+    executor = ActionExecutor(
+        FakeController(), UnexpectedCapture(), LayoutProfile(),
+        config={"frame_diff_threshold": 1.0},
+    )
+    before = SimpleNamespace(png=b"before")
+    after = SimpleNamespace(png=b"after")
+    executor._action_region = lambda action, obs: None
+    executor._region_diff = lambda *args: 0.0
+    monkeypatch.setattr(module, "diff_score", lambda *args: 42.0)
+    ok, changed, note = executor._verify(Action("START_COOKING", station="grill"), {}, before, after)
+    assert ok is False
+    assert changed is True
+    assert "no target region" in note
 
 
 def test_drag_source_must_be_inside_known_screen_bounds():

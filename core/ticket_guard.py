@@ -285,10 +285,19 @@ class TicketGuard:
         """
         events: list[str] = []
         before = None
-        try:
-            before = self.read_ticket()
-        except Exception as exc:  # noqa: BLE001
-            events.append(f"ticket read before failed: {exc}")
+        if tap_mulai:
+            try:
+                before = self.read_ticket()
+            except Exception as exc:  # noqa: BLE001
+                events.append(f"ticket read before failed: {exc}")
+                return BoundedSession(started=False, killed=False, session_seconds=0.0,
+                                      body_seconds=0.0, detail="ticket precheck failed; no tap",
+                                      events=events)
+            if before is None or not before.known or before.count is None or before.count <= 0:
+                events.append("ticket precheck refused: count unknown or zero; no tap")
+                return BoundedSession(started=False, killed=False, session_seconds=0.0,
+                                      body_seconds=0.0, ticket_before=before,
+                                      detail="ticket precheck refused; no tap", events=events)
         t_tap = time.monotonic()
         if tap_mulai:
             point = self.entry_point()
@@ -361,6 +370,14 @@ class TicketGuard:
             self.log(f"ticket precheck {time.monotonic() - t_read0:.2f}s (outside the budget)")
         except Exception as exc:  # noqa: BLE001
             events.append(f"ticket read before failed: {exc}")
+            return BoundedSession(started=False, killed=False, session_seconds=0.0,
+                                  body_seconds=0.0, detail="ticket precheck failed; no tap",
+                                  events=events)
+        if before is None or not before.known or before.count is None or before.count <= 0:
+            events.append("ticket precheck refused: count unknown or zero; no tap")
+            return BoundedSession(started=False, killed=False, session_seconds=0.0,
+                                  body_seconds=0.0, ticket_before=before,
+                                  detail="ticket precheck refused; no tap", events=events)
         t_tap = time.monotonic()
         deadline = t_tap + float(max_seconds)
         point = self.entry_point()

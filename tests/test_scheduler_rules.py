@@ -61,7 +61,12 @@ def test_station_family_splits_slot_index():
     assert station_family("grill") == "grill"
 
 
-# ------------------------------------------------------- station compatibility
+# ------------------------------------------------------- station serialization
+def test_station_observation_serializes_target_box_for_action_verification():
+    station_slot = station("grill")
+    assert station_slot.as_dict()["box"] == {"x": 0, "y": 0, "w": 40, "h": 40}
+
+
 def test_incompatible_station_is_never_used():
     """Soda needs a dispenser; an idle grill must not be tapped for it."""
     p = Planner(book(recipe("soda", stations=("dispenser",))))

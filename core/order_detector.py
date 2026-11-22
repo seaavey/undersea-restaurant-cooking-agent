@@ -144,6 +144,7 @@ class StationSlot:
             "progress_confidence": round(self.progress_confidence, 3),
             "product": self.product,
             "confidence": round(self.confidence, 3),
+            "box": self.box.as_dict(),
             "tap": self.open_point.as_tuple(),
         }
 

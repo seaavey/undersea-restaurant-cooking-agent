@@ -36,9 +36,7 @@ class FakeAdb:
 
     # adb surface used by TicketGuard
     def screencap_png(self) -> bytes:
-        if not self.lobby_after_kill:
-            return b"not a png"          # no lobby ever: transition frame forever
-        if not self.alive:
+        if not self.alive and not self.lobby_after_kill:
             return b"not a png"          # mimics the post-kill splash screen
         return FIXTURE.read_bytes()
 
@@ -207,6 +205,66 @@ def test_watchdog_refused_stop_does_not_claim_killed():
     assert result.killed is False
     assert adb.kills == []
     assert any("watchdog force-stop" in e and "refused" in e for e in result.events)
+
+
+def test_start_passive_refuses_unknown_or_empty_ticket_before_tapping(monkeypatch):
+    from core.ticket_guard import TicketReading
+
+    for reading in (TicketReading(None, 0.0), TicketReading(0, 0.9), None):
+        adb = FakeAdb(lobby_after_kill=False)
+        guard = TicketGuard(adb=adb)
+        guard.read_ticket = lambda reading=reading: reading
+        body_calls = []
+        result = guard.start_passive(lambda deadline: body_calls.append(deadline), max_seconds=1.0)
+        assert result.started is False
+        assert adb.taps == []
+        assert body_calls == []
+
+
+def test_start_passive_refuses_ticket_read_error_before_tapping():
+    adb = FakeAdb(lobby_after_kill=False)
+    guard = TicketGuard(adb=adb)
+    def fail_read():
+        raise RuntimeError("read failed")
+    guard.read_ticket = fail_read
+    result = guard.start_passive(lambda deadline: None, max_seconds=1.0)
+    assert result.started is False
+    assert adb.taps == []
+
+
+def test_start_passive_without_tap_does_not_require_ticket():
+    adb = FakeAdb(lobby_after_kill=True)
+    guard = TicketGuard(adb=adb)
+    def fail_read():
+        raise AssertionError("no ticket read needed when not starting")
+    guard.read_ticket = fail_read
+    result = guard.start_passive(lambda deadline: "observed", max_seconds=0.1, tap_mulai=False)
+    assert result.started is True
+    assert result.body_result == "observed"
+    assert adb.taps == []
+
+
+def test_start_bounded_refuses_unknown_or_empty_ticket_before_tapping():
+    from core.ticket_guard import TicketReading
+
+    for reading in (TicketReading(None, 0.0), TicketReading(0, 0.9), None):
+        adb = FakeAdb(lobby_after_kill=False)
+        guard = TicketGuard(adb=adb, kill_enabled=True)
+        guard.read_ticket = lambda reading=reading: reading
+        result = guard.start_bounded(lambda deadline: None, max_seconds=1.0)
+        assert result.started is False
+        assert adb.taps == []
+
+
+def test_start_bounded_refuses_ticket_read_error_before_tapping():
+    adb = FakeAdb(lobby_after_kill=False)
+    guard = TicketGuard(adb=adb, kill_enabled=True)
+    def fail_read():
+        raise RuntimeError("read failed")
+    guard.read_ticket = fail_read
+    result = guard.start_bounded(lambda deadline: None, max_seconds=1.0)
+    assert result.started is False
+    assert adb.taps == []
 
 
 def test_failed_force_stop_is_not_reported_as_killed():

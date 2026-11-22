@@ -22,13 +22,30 @@ from .screen_capture import decode_png, diff_score
 from .timing import RateLimiter
 from .types import Box, Point
 
-# Actions whose success may never be inferred from a whole-frame diff: the
-# spec forbids calling a serve done because the screen moved.
-REQUIRE_SEMANTIC_VERIFY = {"SERVE_CUSTOMER"}
-
 
 class GuardError(RuntimeError):
     pass
+
+def _segment_intersects_box(start: Point, end: Point, box: Box) -> bool:
+    """Return whether the swipe segment touches a half-open forbidden box."""
+    x0, y0 = float(start.x), float(start.y)
+    dx, dy = float(end.x - start.x), float(end.y - start.y)
+    t_min, t_max = 0.0, 1.0
+    for origin, delta, low, high in (
+        (x0, dx, float(box.x), float(box.x2)),
+        (y0, dy, float(box.y), float(box.y2)),
+    ):
+        if delta == 0:
+            if origin < low or origin >= high:
+                return False
+            continue
+        first, second = (low - origin) / delta, (high - origin) / delta
+        enter, leave = min(first, second), max(first, second)
+        t_min = max(t_min, enter)
+        t_max = min(t_max, leave)
+        if t_min >= t_max:
+            return False
+    return True
 
 
 class AnyPoint(Protocol):
@@ -250,19 +267,17 @@ class ActionExecutor:
 
     def _verify(self, action: Action, obs_view: dict[str, Any] | None,
                 before: Any, after: Any) -> tuple[bool, bool, str]:
-        """Confirm *this* action semantically; a generic diff is never enough.
+        """Reject success unless the target region itself changes.
 
-        A serve needs the customer's card to change (item consumed or card gone).
-        A station action needs that station region to change. Only when a region
-        is unknown do we fall back to the whole-frame diff, and then the result is
-        reported as `changed` without being called a success.
+        Live serving has an additional card-item semantic check in the state
+        machine; this pixel check alone never proves the requested item was served.
         """
         changed = diff_score(before.png, after.png) >= self.change_threshold
         region = self._action_region(action, obs_view)
+        # Unknown target regions cannot establish action success: unrelated
+        # animation elsewhere in the frame must not count as this action.
         if region is None:
-            if action.type in REQUIRE_SEMANTIC_VERIFY:
-                return False, changed, f"cannot verify {action.type}: no target region known"
-            return changed, changed, "" if changed else "screen did not change"
+            return False, changed, f"cannot verify {action.type}: no target region known"
         delta = self._region_diff(before.png, after.png, region)
         ok = delta >= self.change_threshold
         return ok, changed, "" if ok else f"{action.type} target region unchanged (delta {delta:.2f})"
@@ -301,9 +316,35 @@ class ActionExecutor:
         if roi is None:
             return ExecutionResult(action=Action("WAIT"), ok=False, changed=False, duration=0.0,
                                    error="no inventory ROI")
-        c = roi.center
         start = time.monotonic()
-        self.guard.allow_tap()
-        self.controller.swipe(c.x, c.y, c.x + dx, c.y + dy, duration_ms)
-        return ExecutionResult(action=Action("SELECT_INGREDIENT", item="shelf_swipe"),
-                               ok=True, changed=True, duration=time.monotonic() - start, point=c)
+        start_point = roi.center
+        end_point = Point(start_point.x + dx, start_point.y + dy)
+        try:
+            width, height = self.controller.screen_size()
+            if width <= 0 or height <= 0:
+                raise GuardError("screen dimensions unavailable; swipe refused")
+            self.guard.check_point(start_point, width, height)
+            self.guard.check_point(end_point, width, height)
+            if any(_segment_intersects_box(start_point, end_point, box)
+                   for box in self.profile.scaled_forbidden(width, height)):
+                raise GuardError("swipe path crosses forbidden region")
+        except Exception as exc:  # noqa: BLE001 - invalid dimensions fail closed
+            return ExecutionResult(action=Action("SELECT_INGREDIENT", item="shelf_swipe"),
+                                   ok=False, changed=False, duration=time.monotonic() - start,
+                                   error=str(exc))
+        try:
+            before = self.capture.capture()
+            self.guard.allow_tap()
+            self.controller.swipe(start_point.x, start_point.y, end_point.x, end_point.y,
+                                  int(duration_ms))
+            time.sleep(self.settle)
+            after = self.capture.capture()
+            changed = self._region_diff(before.png, after.png, roi) >= self.change_threshold
+            return ExecutionResult(action=Action("SELECT_INGREDIENT", item="shelf_swipe"),
+                                   ok=changed, changed=changed,
+                                   duration=time.monotonic() - start, point=start_point,
+                                   error="" if changed else "inventory region unchanged after swipe")
+        except Exception as exc:  # noqa: BLE001 - failed observation is not success
+            return ExecutionResult(action=Action("SELECT_INGREDIENT", item="shelf_swipe"),
+                                   ok=False, changed=False, duration=time.monotonic() - start,
+                                   point=start_point, error=str(exc))
