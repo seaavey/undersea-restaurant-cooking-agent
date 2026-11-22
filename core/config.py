@@ -25,6 +25,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "entry_max_attempts": 2,
         "tick_seconds": 0.45,
         "session_seconds": 300.0,
+        "round_seconds_default": 0.0,
         "max_actions_before_resync": 40,
         "action_settle_seconds": 0.35,
         "detection_timeout_seconds": 3.0,
@@ -32,12 +33,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "unknown_state_recovery_attempts": 3,
         "dry_run": True,
         "block_transactions": True,
+        "serve_gesture": "tap",
+        "drag_duration_ms": 600,
     },
     "vision": {
         "confidence_threshold": 0.78,
         "order_confidence_threshold": 0.82,
         "template_dir": "assets/templates",
-        "profile_path": "assets/profiles/default.yaml",
+        "profile_path": "assets/profiles/itel_p661n_1612x720.yaml",
+        "search_outside_order_roi": False,
         "match_method": "ccoeff_normed",
         "multiscale": [0.85, 0.92, 1.0, 1.08, 1.15],
         "max_detections_per_template": 6,
@@ -58,7 +62,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "scheduling": {
         "min_deadline_margin_seconds": 1.2,
         "max_parallel_orders": 4,
-        "stale_customer_seconds": 6.0,
+        "retry_backoff_seconds": 12.0,
+        "deadline_abandon_below": 0.05,
     },
     "jev": {
         "enabled": False,
@@ -91,6 +96,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "forbidden_regions": [],
         "forbidden_templates": ["buy", "purchase", "topup", "diamond", "transaction", "confirm_payment"],
         "max_taps_per_second": 6,
+    },
+    "shop": {
+        "enabled": True,
+        "state_path": "logs/shop_state.json",
     },
     "logging": {
         "dir": "logs",

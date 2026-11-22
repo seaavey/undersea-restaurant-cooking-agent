@@ -152,20 +152,19 @@ class VisionEngine:
                 scaled = cv2.resize(tt, (tw, th),
                                     interpolation=cv2.INTER_AREA if down else cv2.INTER_LINEAR)
             res = cv2.matchTemplate(gt, scaled, self.method)
-            if self.method == cv2.TM_SQDIFF_NORMED:
-                score_map = 1.0 - res
-            else:
-                score_map = res
-            score_map = np.nan_to_num(score_map, nan=0.0, posinf=0.0, neginf=0.0)
-            hits = np.argwhere(score_map >= thr)
-            if hits.size == 0:
+            score_map = (1.0 - res) if self.method == cv2.TM_SQDIFF_NORMED else res
+            # NaN never satisfies `>= thr`, so a single mask pass is both the
+            # correctness guard and the only array scan needed here.
+            mask = score_map >= thr
+            if not mask.any():
                 continue
-            values = score_map[score_map >= thr]
+            hits = np.argwhere(mask)
+            values = score_map[mask]
             order = np.argsort(values)[::-1][: template.max_instances * 2]
             picked: list[Detection] = []
             for idx in order:
                 y, x = int(hits[idx][0]), int(hits[idx][1])
-                score = float(values[idx])
+                score = min(1.0, max(0.0, float(values[idx])))
                 box = Box(off_x + x, off_y + y, tw, th)
                 if any(_iou(box, p.box) > 0.35 for p in picked if p.box):
                     continue
@@ -195,9 +194,15 @@ class VisionEngine:
                    region: Box | None = None, exact: bool = True) -> list[Detection]:
         """Match one template per name. Names resolve against the library exactly,
         so asking for `product:*` can never accidentally run a `station:*` template.
+
+        `names=None` means "every template"; an empty list means "none". That
+        distinction matters: a missing prefix used to fall through to `or` and
+        scan the whole frame with all 16 templates (~2 s on 1612x720).
         """
+        if names is None:
+            names = self.library.names()
         out: list[Detection] = []
-        for name in (names or self.library.names()):
+        for name in names:
             if exact and name not in self.library.templates:
                 continue
             out.extend(self.detect(img, name, region))

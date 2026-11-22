@@ -16,7 +16,8 @@ runtime:
   entry_post_tap_wait: 2.5
   entry_max_attempts: 2
   tick_seconds: 0.45          # ~2.2 decisions/s; i5-6200U can afford more if needed
-  session_seconds: 300
+  session_seconds: 300        # local automation WATCHDOG, not the in-game round length
+  round_seconds_default: 0    # in-game round length; 0 = unknown (never guessed)
   max_actions_before_resync: 40
   action_settle_seconds: 0.35
   detection_timeout_seconds: 3.0
@@ -24,12 +25,19 @@ runtime:
   unknown_state_recovery_attempts: 2
   dry_run: true               # SAFETY: must be false (or `run --live`) to tap
   dedupe_window_seconds: 0.6
+  # Serving: community evidence says drag finished food onto the customer, but
+  # that has never been verified on this device, so the default stays "tap".
+  serve_gesture: tap          # tap | drag
+  drag_duration_ms: 600
 
 vision:
   confidence_threshold: 0.78
   order_confidence_threshold: 0.82
   template_dir: assets/templates
-  profile_path: assets/profiles/default.yaml
+  # Point at the measured device profile; default.yaml is an empty placeholder,
+  # and using it means full-frame ROIs (16 templates over 1612x720 = ~2 s/frame).
+  profile_path: assets/profiles/itel_p661n_1612x720.yaml
+  search_outside_order_roi: false   # extra 3x-cost sweep; never matched anything real
   match_method: ccoeff_normed
   multiscale: [0.9, 1.0, 1.1]
   max_detections_per_template: 6
@@ -48,8 +56,12 @@ recipes:
 scheduling:
   min_deadline_margin_seconds: 1.2
   max_parallel_orders: 4
-  stale_customer_seconds: 6.0
   serve_dedupe_window_seconds: 4.0
+  # Backoff after the same action failed twice; released early when a new
+  # ingredient-shortage banner appears.
+  retry_backoff_seconds: 12.0
+  # Card meter fraction below which an order is written off (not seconds).
+  deadline_abandon_below: 0.05
 
 jev:
   enabled: false              # keeps the bot fully deterministic until you opt in
@@ -79,6 +91,12 @@ safety:
   # action whose label contains these words.
   forbidden_templates: [buy, purchase, topup, diamond, transaction, confirm_payment]
   max_taps_per_second: 6
+
+shop:
+  # Read-only shop intelligence. Loaded from a saved state file; the agent never
+  # purchases, upgrades, refreshes or confirms anything.
+  enabled: true
+  state_path: logs/shop_state.json
 
 logging:
   dir: logs
