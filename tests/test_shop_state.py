@@ -84,3 +84,46 @@ def test_multiple_station_and_speed_fields_from_one_frame_are_preserved():
     constraints = cook_constraints(merge_shop_state(ShopState(), obs))
     assert constraints.station_capacity == {"oven": 3, "grill": 2}
     assert constraints.speed_deltas == {"burger": -1.0, "pizza": -1.0}
+
+
+def test_lower_confidence_read_cannot_replace_individual_station_or_speed():
+    first = ShopObservation(fields={
+        "station_capacity_oven": observed(3, confidence=0.95),
+        "station_capacity_grill": observed(2, confidence=0.9),
+        "speed_delta_burger": observed(-2.0, confidence=0.95),
+        "speed_delta_pizza": observed(-1.0, confidence=0.9),
+    })
+    weaker = ShopObservation(fields={
+        "station_capacity_oven": observed(1, confidence=0.6),
+        "station_capacity_grill": observed(4, confidence=0.96),
+        "speed_delta_burger": observed(0.0, confidence=0.6),
+        "speed_delta_pizza": observed(-3.0, confidence=0.96),
+    })
+    state = merge_shop_state(merge_shop_state(ShopState(), first), weaker)
+    constraints = cook_constraints(state)
+    assert constraints.station_capacity == {"oven": 3, "grill": 4}
+    assert constraints.speed_deltas == {"burger": -2.0, "pizza": -3.0}
+    assert state.station_capacity["oven"].confidence == 0.95
+    assert state.speed_delta_confidence == {"burger": 0.95, "pizza": 0.96}
+
+
+def test_speed_confidence_survives_save_reload(tmp_path):
+    path = tmp_path / "shop.json"
+    state = merge_shop_state(ShopState(), ShopObservation(fields={
+        "speed_delta_burger": observed(-2.0, confidence=0.95),
+    }))
+    state.save(path)
+    reloaded = ShopState.load(path)
+    assert reloaded.speed_delta_confidence == {"burger": 0.95}
+    weaker = ShopObservation(fields={"speed_delta_burger": observed(0.0, confidence=0.6)})
+    assert merge_shop_state(reloaded, weaker).speed_deltas == {"burger": -2.0}
+
+
+def test_legacy_speed_file_without_confidence_remains_loadable():
+    state = ShopState.from_dict({"speed_deltas": {"burger": -1.0}})
+    assert state.speed_deltas == {"burger": -1.0}
+    updated = merge_shop_state(state, ShopObservation(fields={
+        "speed_delta_burger": observed(-2.0, confidence=0.9),
+    }))
+    assert updated.speed_deltas == {"burger": -2.0}
+    assert updated.speed_delta_confidence == {"burger": 0.9}
