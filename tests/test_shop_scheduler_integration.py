@@ -162,3 +162,23 @@ def test_shop_module_exposes_no_executable_purchase_api():
     public = {name for name in dir(mod) if not name.startswith("_")}
     forbidden = {"buy", "purchase", "upgrade", "spend", "refresh"}
     assert not (public & forbidden)
+
+
+def test_verified_empty_unlocked_foods_block_all_dishes():
+    state = ShopState().apply(verified(unlocked_foods=[]))
+    planner = Planner(book(recipe("pizza", ("oven",))))
+    planner.apply_constraints(cook_constraints(state))
+    assert planner.unlocked_foods == set()
+    action = planner.plan(obs([customer("c1", "pizza")], [station("oven")]),
+                          WorldState(), now=0.0)
+    assert action.type == "WAIT"
+
+
+def test_verified_zero_station_capacity_disables_that_station():
+    state = ShopState().apply(verified(station_capacity_oven=0))
+    planner = Planner(book(recipe("pizza", ("oven",))))
+    planner.apply_constraints(cook_constraints(state))
+    assert planner._capacity_for("oven_1") == 0
+    action = planner.plan(obs([customer("c1", "pizza")], [station("oven_1")]),
+                          WorldState(), now=0.0)
+    assert action.type == "WAIT"
