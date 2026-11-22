@@ -140,9 +140,11 @@ class StationSlot:
     progress_confidence: float
     product: str | None
     confidence: float
+    job_eta: float | None = None
+    tap_sequence: list[Point] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "state": self.state,
             "progress": round(self.progress, 3),
@@ -152,6 +154,9 @@ class StationSlot:
             "box": self.box.as_dict(),
             "tap": self.open_point.as_tuple(),
         }
+        if self.tap_sequence:
+            out["tap_sequence"] = [p.as_tuple() for p in self.tap_sequence]
+        return out
 
 
 @dataclass
@@ -164,6 +169,8 @@ class GameObservation:
     stations: list[StationSlot] = field(default_factory=list)
     inventory: list[str] = field(default_factory=list)
     ready_items: list[str] = field(default_factory=list)
+    ready_sources: dict[str, list[Point]] = field(default_factory=dict)
+    recreate_sequences: dict[str, list[Point]] = field(default_factory=dict)
     shortages: list[str] = field(default_factory=list)
     timer_ratio: float = 0.0
     timer_confidence: float = 0.0
@@ -179,6 +186,14 @@ class GameObservation:
             "stations": [s.as_dict() for s in self.stations],
             "inventory": self.inventory,
             "ready_items": self.ready_items,
+            "ready_sources": {
+                k: [p.as_tuple() for p in pts]
+                for k, pts in self.ready_sources.items()
+            },
+            **({"recreate_sequences": {
+                k: [p.as_tuple() for p in pts]
+                for k, pts in self.recreate_sequences.items()
+            }} if self.recreate_sequences else {}),
             "shortages": self.shortages,
             "timer_ratio": round(self.timer_ratio, 3),
             "timer_confidence": round(self.timer_confidence, 3),
@@ -188,9 +203,11 @@ class GameObservation:
 
 class OrderDetector:
     def __init__(self, engine: VisionEngine, profile: LayoutProfile,
-                 config: dict[str, Any] | None = None):
+                 config: dict[str, Any] | None = None,
+                 kitchen_detector: Any | None = None):
         self.engine = engine
         self.profile = profile
+        self.kitchen_detector = kitchen_detector
         cfg = config or {}
         self.confidence_threshold = float(cfg.get("confidence_threshold", 0.78))
         self.order_threshold = float(cfg.get("order_confidence_threshold", 0.82))
@@ -387,18 +404,22 @@ class OrderDetector:
                         continue
                     items.append(OrderItem(food=food,
                                            quantity=int(det.extra.get("quantity", 1))))
-                top = group[0].box
-                assert top is not None
+                group_boxes = [d.box for d in group if d.box is not None]
+                card_box = Box.bounding(group_boxes) if group_boxes else group[0].box
+                assert card_box is not None
+                slot_id, drop_pt = self._resolve_column_slot(card_box, w, h)
                 slot = OrderSlot(
-                    id=self._stable_id(top),
-                    order_box=top,
-                    tap_point=group[0].point or top.center,
+                    id=slot_id or self._stable_id(card_box),
+                    order_box=card_box,
+                    tap_point=drop_pt or group[0].point or card_box.center,
                     items=items,
                     confidence=max(d.confidence for d in group),
                     order_confidence=max(d.confidence for d in group),
                 )
+                self._read_deadline(slot, img, w, h)
                 obs.customers.append(slot)
-                obs.warnings.append("no customer:* template; using order bubble as customer anchor")
+                if drop_pt is None:
+                    obs.warnings.append("no customer:* template; using order bubble as customer anchor")
 
         # Nothing above the gate may vanish without a trace. An icon that was
         # detected confidently but never landed on a customer card means the
@@ -407,7 +428,8 @@ class OrderDetector:
         for det in confirmed_orders:
             if det.box is None:
                 continue
-            if any(box is not None and _iou_simple(box, det.box) > 0.3 for box in claimed_boxes):
+            if any(box is not None and (_iou_simple(box, det.box) > 0.3 or _contains_center(box, det.box))
+                   for box in claimed_boxes):
                 continue
             obs.warnings.append(
                 f"orphan order icon {det.label} at ({det.box.x},{det.box.y}) "
@@ -481,12 +503,48 @@ class OrderDetector:
         obs.ready_items = sorted(station_products | {canonical_item(_strip(d.label, PRODUCT_PREFIX))
                                                       for d in outside})
 
+        # ---- calibrated kitchen stations & ready pickup points (optional)
+        if self.kitchen_detector is not None:
+            ksnap = self.kitchen_detector.detect(img)
+            if ksnap.in_kitchen:
+                existing_ids = {s.id for s in obs.stations}
+                for st in ksnap.stations:
+                    if st.id not in existing_ids:
+                        obs.stations.append(st)
+                        existing_ids.add(st.id)
+                merged_ready = set(obs.ready_items) | {canonical_item(r) for r in ksnap.ready_items}
+                obs.ready_items = sorted(merged_ready)
+                obs.ready_sources = dict(ksnap.ready_sources)
+                obs.recreate_sequences = dict(getattr(ksnap, "recreate_sequences", {}) or {})
+
         # ---- timer (only if a bar ROI exists)
         if not timer_roi.is_empty() and not self._is_full(timer_roi):
             reading = self.engine.measure_progress(img, timer_roi)
             obs.timer_ratio = reading.ratio
             obs.timer_confidence = reading.confidence
         return obs
+
+    def _resolve_column_slot(self, card_box: Box, width: int, height: int) -> tuple[str | None, Point | None]:
+        """Match an order card box to a calibrated ``serve_drop:*`` customer column."""
+        scale_x = width / 1612.0 if width > 0 else 1.0
+        lo = 60.0 * scale_x
+        hi = 175.0 * scale_x
+        ideal = 110.0 * scale_x
+        best_dist = float("inf")
+        best_res: tuple[str, Point] | None = None
+        for key, anchor in self.profile.anchors.items():
+            if not key.startswith("serve_drop:"):
+                continue
+            scaled = self.profile.scaled(anchor, width, height)
+            drop_pt = scaled.center
+            dx = card_box.center.x - drop_pt.x
+            if lo <= dx <= hi:
+                dist = abs(dx - ideal)
+                if dist < best_dist:
+                    best_dist = dist
+                    suffix = key.split(":", 1)[1]
+                    best_res = (f"customer_{suffix}", drop_pt)
+        return best_res if best_res is not None else (None, None)
 
     def _read_deadline(self, slot: OrderSlot, img, width: int, height: int) -> None:
         """Read the deadline meter on the card's left edge when it is configured.
@@ -496,10 +554,27 @@ class OrderDetector:
         rather than guessing a geometry for every possible card layout.
         """
         box = None
-        for key in (f"deadline:{slot.id}", "deadline:any", "deadline"):
-            if key in self.profile.anchors:
-                box = self.profile.scaled(self.profile.anchors[key], width, height)
-                break
+        if f"deadline:{slot.id}" in self.profile.anchors:
+            box = self.profile.scaled(self.profile.anchors[f"deadline:{slot.id}"], width, height)
+        if box is None:
+            scale_x = width / 1612.0 if width > 0 else 1.0
+            lo = 10.0 * scale_x
+            hi = 95.0 * scale_x
+            ideal = 30.0 * scale_x
+            best_dist = float("inf")
+            for key, anchor in self.profile.anchors.items():
+                if not key.startswith("deadline:slot_"):
+                    continue
+                scaled = self.profile.scaled(anchor, width, height)
+                dx = slot.order_box.center.x - scaled.center.x
+                if lo <= dx <= hi and abs(dx - ideal) < best_dist:
+                    best_dist = abs(dx - ideal)
+                    box = scaled
+        if box is None:
+            for key in ("deadline:any", "deadline"):
+                if key in self.profile.anchors:
+                    box = self.profile.scaled(self.profile.anchors[key], width, height)
+                    break
         if box is None or img is None:
             return
         cfg = self.meter_config
@@ -507,6 +582,12 @@ class OrderDetector:
                                       fill_hue=cfg.get("fill_hue"),
                                       tolerance=cfg.get("tolerance", 70),
                                       min_saturation=cfg.get("min_saturation", 90))
+        if not reading.usable and cfg.get("fill_bgr") is not None:
+            # Urgent "Tergesa" customer cards use a red bar instead of green.
+            red = read_vertical_meter(img, box, fill_hue=(170, 10),
+                                       min_saturation=140, min_value=140)
+            if red.usable and red.fill >= 0.16:
+                reading = red
         if reading.usable:
             slot.deadline_fill = reading.fill
             slot.deadline_confidence = reading.confidence
