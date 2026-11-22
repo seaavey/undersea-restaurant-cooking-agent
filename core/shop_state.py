@@ -81,6 +81,7 @@ class ShopState:
     unlocked_foods: ObservedField | None = None
     food_coins: ObservedField | None = None
     speed_deltas: dict[str, float] = field(default_factory=dict)
+    speed_delta_confidence: dict[str, float] = field(default_factory=dict)
     buffs: list[Buff] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -90,7 +91,9 @@ class ShopState:
                 "station_capacity": {k: v.as_dict() for k, v in self.station_capacity.items()},
                 "unlocked_foods": _field_dict(self.unlocked_foods),
                 "food_coins": _field_dict(self.food_coins),
-                "speed_deltas": dict(self.speed_deltas), "buffs": [b.as_dict() for b in self.buffs]}
+                "speed_deltas": dict(self.speed_deltas),
+                "speed_delta_confidence": dict(self.speed_delta_confidence),
+                "buffs": [b.as_dict() for b in self.buffs]}
 
     def apply(self, observation: ShopObservation) -> ShopState:
         return merge_shop_state(self, observation)
@@ -141,6 +144,7 @@ class ShopState:
                    income_bonus_pct=field_of("income_bonus_pct"), station_capacity=caps,
                    unlocked_foods=field_of("unlocked_foods"), food_coins=field_of("food_coins"),
                    speed_deltas={k: float(v) for k, v in (data.get("speed_deltas") or {}).items()},
+                   speed_delta_confidence={k: float(v) for k, v in (data.get("speed_delta_confidence") or {}).items()},
                    buffs=buffs)
 
 
@@ -160,20 +164,33 @@ def merge_shop_state(current: ShopState, observation: ShopObservation, floor: fl
         if key in _FIELDS:
             updates[key] = value
         elif key.startswith("station_capacity_"):
+            station = key.removeprefix("station_capacity_")
+            old = current.station_capacity.get(station)
+            if old is not None and old.usable(floor) and value.confidence < old.confidence:
+                continue
             stations = dict(updates.get("station_capacity", current.station_capacity))
-            stations[key.removeprefix("station_capacity_")] = value
+            stations[station] = value
             updates["station_capacity"] = stations
         elif key.startswith("speed_delta_") and isinstance(value.value, (int, float)):
+            food = key.removeprefix("speed_delta_")
+            # Legacy saved speed deltas have no confidence metadata; treat as floor.
+            old_confidence = current.speed_delta_confidence.get(
+                food, floor if food in current.speed_deltas else 0.0)
+            if value.confidence < old_confidence:
+                continue
             speeds = dict(updates.get("speed_deltas", current.speed_deltas))
-            speeds[key.removeprefix("speed_delta_")] = float(value.value)
+            speeds[food] = float(value.value)
             updates["speed_deltas"] = speeds
+            confidences = dict(updates.get("speed_delta_confidence", current.speed_delta_confidence))
+            confidences[food] = value.confidence
+            updates["speed_delta_confidence"] = confidences
     for key in _FIELDS:
         old, new = getattr(current, key), updates.get(key)
         if new is not None and old is not None and old.usable(floor) and new.confidence < old.confidence:
             updates.pop(key)
     return ShopState(**{name: updates.get(name, getattr(current, name)) for name in
                         ("max_customers", "round_seconds", "income_bonus_pct", "station_capacity",
-                         "unlocked_foods", "food_coins", "speed_deltas")},
+                         "unlocked_foods", "food_coins", "speed_deltas", "speed_delta_confidence")},
                      buffs=list(observation.buffs) if observation.buffs else list(current.buffs))
 
 
