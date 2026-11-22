@@ -63,6 +63,7 @@ class CookingAgent:
         preview_writer: Callable[[Any, GameObservation], None] | None = None,
         decision_engine=None,
         entry_gate=None,
+        shop_state=None,
     ):
         cfg = config or {}
         self.capture = capture
@@ -70,6 +71,10 @@ class CookingAgent:
         self.scheduler = scheduler
         self.executor = executor
         self.decision_engine = decision_engine
+        # Optional read-only shop intelligence (core/shop_state.py). Duck-typed:
+        # an unread shop must never block gameplay.
+        self.shop_state = shop_state
+        self.default_round_seconds = float(cfg.get("round_seconds_default", 0.0)) or None
         self.clock = clock or Clock()
         self.tick = float(cfg.get("tick_seconds", 0.45))
         self.session_seconds = float(cfg.get("session_seconds", 300.0))
@@ -210,6 +215,11 @@ class CookingAgent:
 
             self._set(State.VERIFY, action.type)
             ok = bool(getattr(execution, "ok", False))
+            if ok and action.type == "SERVE_CUSTOMER":
+                ok, note = self._confirm_serve(action)
+                if not ok:
+                    execution.ok = False
+                    execution.error = note
             self.scheduler.note_result(action, ok, now=self.clock.now())
             if ok:
                 self.metrics["verified"] += 1
@@ -245,8 +255,9 @@ class CookingAgent:
     def _decide(self) -> Action | None:
         if self.observation is None:
             return None
+        self._apply_shop_constraints()
         deadlines = self._deadline_hints()
-        action = self.scheduler.decide(self.observation, deadlines, self.session_remaining())
+        action = self.scheduler.decide(self.observation, deadlines, self.round_remaining())
         if self.decision_engine is not None:
             action = self.decision_engine.arbitrate(self.observation, action,
                                                     session_remaining=self.session_remaining())
@@ -257,6 +268,55 @@ class CookingAgent:
         if action.type in {"WAIT", "REOBSERVE"}:
             self.log("decide", {"action": action.as_dict()})
         return action
+
+    def _confirm_serve(self, action: Action) -> tuple[bool, str]:
+        """Re-read the frame and require the customer's card to change.
+
+        A serve is never accepted because the screen moved: the requested dish
+        must be consumed (count decrease) or the card must disappear. When the
+        second look is unreadable the serve stays unconfirmed.
+        """
+        from .action_verification import diff_cards, verify_serve
+
+        before = self.observation
+        if before is None:
+            return False, "no observation before serve"
+        try:
+            after_frame = self.capture.capture()
+            after = self.detector.detect(after_frame)
+        except Exception as exc:  # noqa: BLE001 - unverified is the safe verdict
+            return False, f"serve verification failed: {exc}"
+        deltas = diff_cards(before.customers, after.customers)
+        ok, reason = verify_serve(action.customer or "", action.item, deltas)
+        self.log("serve_verify", {"customer": action.customer, "item": action.item,
+                                  "ok": ok, "reason": reason,
+                                  "deltas": [(d.customer, d.consumed(), d.card_gone) for d in deltas]})
+        if ok:
+            self.observation = after
+        return ok, reason
+
+    def _apply_shop_constraints(self) -> None:
+        """Feed verified shop state into the planner, dropping stale readings.
+
+        Called every tick because a shop visit can change capacity, round length
+        or unlocked food mid-session; the scheduler must not keep using the old
+        numbers.
+        """
+        if self.shop_state is None:
+            return
+        try:
+            from .shop_state import cook_constraints
+
+            constraints = cook_constraints(self.shop_state)
+        except Exception as exc:  # noqa: BLE001 - shop state must never break play
+            self.log("shop", {"error": str(exc)})
+            return
+        if constraints is None:
+            return
+        self.scheduler.apply_constraints(constraints)
+        if getattr(self.scheduler.planner, "capacity_mismatch", None):
+            self.log("shop", {"capacity_mismatch":
+                              self.scheduler.planner.capacity_mismatch})
 
     def _deadline_hints(self) -> dict[str, float]:
         """Urgency score per customer: SMALLER = more urgent.
@@ -292,12 +352,39 @@ class CookingAgent:
         time.sleep(min(0.5 * self.metrics["recoveries"], 2.0))
 
     def session_remaining(self) -> float | None:
+        """Local automation watchdog: how long *we* may keep tapping.
+
+        This is not the in-game round length (`round_remaining` is). Keeping them
+        separate stops a 300 s watchdog from being mistaken for a 60-120 s round.
+        """
         if self._started_at is None or self.session_seconds <= 0:
             return None
         elapsed = self.clock.now() - self._started_at - self._resume_offset
         if self._paused_at is not None:
             elapsed -= self.clock.now() - self._paused_at
         return max(0.0, self.session_seconds - elapsed)
+
+    def round_remaining(self) -> float | None:
+        """In-game round clock, from verified shop state or an explicit config.
+
+        Returns None when the round length is unknown, which makes the scheduler
+        skip the "can this dish finish in time" check instead of inventing one.
+        """
+        seconds = None
+        if self.shop_state is not None:
+            field = getattr(self.shop_state, "round_seconds", None)
+            if field is not None and getattr(field, "usable", lambda *_: False)():
+                seconds = float(field.value)
+        if seconds is None:
+            seconds = self.default_round_seconds
+        if seconds is None:
+            return None
+        # The countdown is a property of the round, not of our watchdog.
+        elapsed = self.session_remaining()
+        if elapsed is None:
+            return seconds
+        spent = max(0.0, self.session_seconds - elapsed)
+        return max(0.0, seconds - spent)
 
     # ------------------------------------------------------------------ loop
     def run(self, max_steps: int | None = None, realtime: bool = True) -> list[StepResult]:

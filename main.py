@@ -45,6 +45,7 @@ from core.presentation import overlay_lines
 from core.recipe_engine import RecipeBook
 from core.recorder import Recorder, prune_recordings
 from core.screen_capture import AdbCapture
+from core.shop_state import ShopState
 from core.state_machine import CookingAgent, State
 from core.vision_engine import TemplateLibrary, VisionEngine
 
@@ -206,6 +207,14 @@ class Runner:
                                     key_conf.get("api_key_env"))
         decision = build_decision_engine(cfg.data, client=client)
 
+        shop_state = None
+        shop_path = cfg.resolve_path(cfg.get("shop.state_path", "logs/shop_state.json"))
+        if cfg.get("shop.enabled", True):
+            shop_state = ShopState.load(shop_path)
+            self.logger.info("shop state: %s (verified fields: %s)",
+                             shop_path, sorted(k for k, v in shop_state.as_dict().items()
+                                               if isinstance(v, dict) and v))
+
         rec_dir = cfg.resolve_path(cfg.get("capture.recording_dir"))
         if self.args.record:
             self.recorder = Recorder(rec_dir, config_fingerprint=cfg.fingerprint(),
@@ -230,6 +239,7 @@ class Runner:
             capture, detector, scheduler, executor, cfg.section("runtime"),
             logger=self._on_agent_log, decision_engine=decision,
             preview_writer=self._on_frame, entry_gate=entry_gate,
+            shop_state=shop_state,
         )
         return agent
 
