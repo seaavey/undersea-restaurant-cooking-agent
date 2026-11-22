@@ -160,11 +160,11 @@ def merge_shop_state(current: ShopState, observation: ShopObservation, floor: fl
         if key in _FIELDS:
             updates[key] = value
         elif key.startswith("station_capacity_"):
-            stations = dict(current.station_capacity)
+            stations = dict(updates.get("station_capacity", current.station_capacity))
             stations[key.removeprefix("station_capacity_")] = value
             updates["station_capacity"] = stations
         elif key.startswith("speed_delta_") and isinstance(value.value, (int, float)):
-            speeds = dict(current.speed_deltas)
+            speeds = dict(updates.get("speed_deltas", current.speed_deltas))
             speeds[key.removeprefix("speed_delta_")] = float(value.value)
             updates["speed_deltas"] = speeds
     for key in _FIELDS:
