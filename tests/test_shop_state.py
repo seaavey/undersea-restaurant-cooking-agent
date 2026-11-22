@@ -72,3 +72,15 @@ def test_detect_shop_screen_unknown_without_ui_templates(tmp_path):
             self.library = library
 
     assert detect_shop_screen(Engine(), None) == ("unknown", 0.0)
+
+
+def test_multiple_station_and_speed_fields_from_one_frame_are_preserved():
+    obs = ShopObservation(fields={
+        "station_capacity_oven": observed(3),
+        "station_capacity_grill": observed(2),
+        "speed_delta_burger": observed(-1.0),
+        "speed_delta_pizza": observed(-1.0),
+    })
+    constraints = cook_constraints(merge_shop_state(ShopState(), obs))
+    assert constraints.station_capacity == {"oven": 3, "grill": 2}
+    assert constraints.speed_deltas == {"burger": -1.0, "pizza": -1.0}
