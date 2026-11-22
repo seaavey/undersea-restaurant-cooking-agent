@@ -18,9 +18,13 @@ from typing import Any, Callable, Protocol
 
 from .cooking_scheduler import Action
 from .layout_profile import LayoutProfile
-from .screen_capture import diff_score
+from .screen_capture import decode_png, diff_score
 from .timing import RateLimiter
 from .types import Box, Point
+
+# Actions whose success may never be inferred from a whole-frame diff: the
+# spec forbids calling a serve done because the screen moved.
+REQUIRE_SEMANTIC_VERIFY = {"SERVE_CUSTOMER"}
 
 
 class GuardError(RuntimeError):
@@ -109,6 +113,10 @@ class ActionExecutor:
         self.change_threshold = float(cfg.get("frame_diff_threshold", 2.0))
         self.verify_timeout = float(cfg.get("detection_timeout_seconds", 1.8))
         self.dedupe_window = float(cfg.get("dedupe_window_seconds", 0.6))
+        # Community evidence only (drag-to-serve is not locally verified yet),
+        # so the drag is opt-in and a tap remains the documented fallback.
+        self.serve_gesture = str(cfg.get("serve_gesture", "tap")).lower()
+        self.drag_duration_ms = int(cfg.get("drag_duration_ms", 600))
         self.anchors = {k: Point.from_any(v) for k, v in (anchors or {}).items()}
         self.clock = clock
         self._last: tuple[Point, float] | None = None
@@ -197,16 +205,26 @@ class ActionExecutor:
             if frame is None:
                 frame = self.capture.capture()
             self.guard.allow_tap()
-            self.controller.tap(point.x, point.y)
+            source = None
+            if action.type == "SERVE_CUSTOMER" and self.serve_gesture == "drag":
+                source = self._serve_source(obs_view)
+                if source is not None:
+                    # Community evidence says finished food is dragged onto the
+                    # customer; a tap is kept only as the documented fallback.
+                    self.controller.drag(source.x, source.y, point.x, point.y,
+                                         int(self.drag_duration_ms))
+            if source is None:
+                self.controller.tap(point.x, point.y)
             self._last = (point, time.monotonic())
             if self.tap_log_writer:
-                self.tap_log_writer({"action": action.as_dict(), "point": point.as_tuple()})
+                self.tap_log_writer({"action": action.as_dict(), "point": point.as_tuple(),
+                                     "gesture": "tap" if source is None else "drag"})
             time.sleep(self.settle)
             after = self.capture.capture()
-            changed = diff_score(frame.png, after.png) >= self.change_threshold
-            res = ExecutionResult(action=action, ok=changed, changed=changed, point=point,
+            ok, changed, note = self._verify(action, obs_view, frame, after)
+            res = ExecutionResult(action=action, ok=ok, changed=changed, point=point,
                                   duration=time.monotonic() - start,
-                                  error="" if changed else "screen did not change")
+                                  error="" if ok else note)
             self.log.append(res)
             return res
         except Exception as exc:  # noqa: BLE001 - surface as failed action
@@ -218,6 +236,63 @@ class ActionExecutor:
             self._in_flight.discard(key)
             if len(self.log) > 500:
                 self.log = self.log[-250:]
+
+    # ------------------------------------------------------------- verify
+    def _serve_source(self, obs_view: dict[str, Any] | None) -> Point | None:
+        """Where the finished dish is drawn: a `product:<item>` blob on screen."""
+        view = obs_view or {}
+        for key in ("serve_source", "plate", "assembly", "assembly_drop"):
+            if key in self.anchors:
+                return self.anchors[key]
+        return None
+
+    def _verify(self, action: Action, obs_view: dict[str, Any] | None,
+                before: Any, after: Any) -> tuple[bool, bool, str]:
+        """Confirm *this* action semantically; a generic diff is never enough.
+
+        A serve needs the customer's card to change (item consumed or card gone).
+        A station action needs that station region to change. Only when a region
+        is unknown do we fall back to the whole-frame diff, and then the result is
+        reported as `changed` without being called a success.
+        """
+        changed = diff_score(before.png, after.png) >= self.change_threshold
+        region = self._action_region(action, obs_view)
+        if region is None:
+            if action.type in REQUIRE_SEMANTIC_VERIFY:
+                return False, changed, f"cannot verify {action.type}: no target region known"
+            return changed, changed, "" if changed else "screen did not change"
+        delta = self._region_diff(before.png, after.png, region)
+        ok = delta >= self.change_threshold
+        return ok, changed, "" if ok else f"{action.type} target region unchanged (delta {delta:.2f})"
+
+    def _action_region(self, action: Action, obs_view: dict[str, Any] | None) -> Box | None:
+        view = obs_view or {}
+        if action.customer:
+            for c in view.get("customers", []):
+                if c.get("id") == action.customer and c.get("box"):
+                    return Box.from_any(c["box"])
+        if action.station:
+            for st in view.get("stations", []):
+                if st.get("id") == action.station and st.get("box"):
+                    return Box.from_any(st["box"])
+        return None
+
+    def _region_diff(self, png_a: bytes, png_b: bytes, box: Box) -> float:
+        """Mean abs diff restricted to `box`."""
+        import cv2
+        import numpy as np
+
+        a = decode_png(png_a)
+        b = decode_png(png_b)
+        if a.shape != b.shape:
+            return 255.0
+        h, w = a.shape[:2]
+        r = box.clip(w, h)
+        if r.is_empty():
+            return 0.0
+        ga = cv2.cvtColor(a[r.y:r.y2, r.x:r.x2], cv2.COLOR_BGR2GRAY)
+        gb = cv2.cvtColor(b[r.y:r.y2, r.x:r.x2], cv2.COLOR_BGR2GRAY)
+        return float(np.abs(ga.astype(np.int16) - gb.astype(np.int16)).mean())
 
     def swipe_shelf(self, dx: int, dy: int = 0, duration_ms: int = 300) -> ExecutionResult:
         roi = self.profile.rois.get("inventory")
