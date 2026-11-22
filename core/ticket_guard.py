@@ -411,11 +411,15 @@ class TicketGuard:
         worker.start()
         worker.join(timeout=max(0.1, deadline - time.monotonic()))
         body_seconds = time.monotonic() - t_body
-        if worker.is_alive():
+        hung = worker.is_alive()
+        if hung:
             events.append("body still running at deadline; abandoned")
             self.log("body exceeded the budget - killing the app under it")
         # Whatever happened in the body, the app dies. This is the ticket rule.
-        self._stop_event.set()          # tells the watchdog the body finished
+        # A hung body must not tell the watchdog to stand down: that is the one
+        # case the watchdog exists for.
+        if not hung:
+            self._stop_event.set()      # body finished on its own
         watchdog.join(timeout=25)
         if not watchdog_fired:
             self.force_stop()
