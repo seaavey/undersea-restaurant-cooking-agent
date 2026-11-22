@@ -1,376 +1,320 @@
 # CONTEXT.md — MLBB Undersea Restaurant Cooking Agent
 
-Working context for any agent or developer who picks this project up. Read this
-first. It states what is **proven**, what is **assumed**, and what is still
-**unknown** — because the project's core rule is that no game mechanic is
-invented.
+Single source of truth for any agent or developer resuming work in this repo.
+**Core rule:** no game mechanic, coordinate, recipe, or state is invented — every
+number below comes from recorded frames, hardware measurements, or verified live
+runs on the target device.
 
-Everything below is traceable to a file in this repo. Where a claim has no
-evidence, it is marked `UNVERIFIED` or `UNKNOWN` on purpose.
+Last updated: **2026-11-23** on branch `impl/undersea-agent-core`
+(`origin`: `https://github.com/seaavey/mlbb-cooking-agent.git`).
 
 ---
 
-## 1. What this project is
+## 1. Overview & Architecture
 
-A Python agent that plays the **Undersea Restaurant** minigame in Mobile Legends
-× SpongeBob ("Friend Fest") through ADB: detect the screen, read customers and
-orders, cook at stations, serve, and keep order under time pressure. Detection
-is state-based (OpenCV on real screenshots), never a static coordinate macro.
+An autonomous Python agent for the **Undersea Restaurant** minigame (MLBB ×
+SpongeBob "Friend Fest") over non-root ADB: screenshot-driven navigation from
+closed app to gameplay, HUD ticket reading, OpenCV 6-station / 7-slot kitchen
+perception, deterministic priority scheduling with interleaved multi-klik bursts
+and immediate post-serve dish recreation, semantic serve verification, and
+optional Codiv JEV arbitration for ambiguous tie-breaks.
 
-Modular, CPU-only, no GPU, no root, no game-file modification, no memory
-injection, no network manipulation of the game.
+CPU-only, no GPU, no root, no game file modification, no memory injection, no
+network tampering.
 
 ```
 mlbb-cooking-agent/
-├── main.py                 # CLI: doctor | record | run | calibrate | replay
-├── config.yaml             # policy knobs (no game coordinates here)
-├── requirements.txt
-├── core/                   # all logic
+├── main.py                CLI: doctor | navigate | jev-check | play | run | calibrate | record | replay | forward
+├── config.yaml            policy knobs only (safety defaults: dry_run=true, allow_ticket_spend=false)
+├── AGENTS.md              hard engineering & safety rules
+├── PROGRESS.md            GameNavigator live milestone log (2026-11-22)
+├── core/                  27 modules (vision, kitchen, nav, scheduler, executor, JEV, orchestrator)
 ├── assets/
-│   ├── templates/          # harvested CV templates + sidecar JSON
-│   ├── profiles/           # layout profiles (measured coordinates)
-│   ├── recipes/            # cooking recipes (validated: false until proven)
-│   └── reference/          # curated screenshots used as ground truth
-├── tools/                  # capture / record / replay / analysis scripts
-├── tests/                  # pytest suite (incl. real-frame regression tests)
-├── docs/wiki/              # detailed notes, one topic per page
-└── logs/                   # runs, captures, analysis output (not source)
+│   ├── profiles/          itel_p661n_1612x720.yaml (calibrated ROIs, drop targets, forbidden zones), default.yaml
+│   ├── recipes/           6 validated recipes (burger, chicken, fries, icecream, pizza, soda) + example_burger.yaml (unvalidated)
+│   ├── templates/         8 top-level (button_mulai + 7 order_*), 9 nav/*, 11 hud_digits/*, 2 digits/*
+│   └── reference/         ground-truth frames incl. frame_kitchen_empty.png
+├── tools/                 18 capture / harvest / replay / analysis scripts
+├── tests/                 pytest suite incl. real-frame regressions
+├── docs/wiki/             16 topic pages
+├── docs/state_evidence_fryer.md       raw fryer occupancy proof
+├── docs/state_evidence_products.md    post-collection product sprite analysis
+├── docs/superpowers/specs/            design specs
+└── logs/                  runs, recordings, screenshots, videos (gitignored)
 ```
 
-### Environment (measured)
+### Local Environment (measured)
 
 | Item       | Value                                                               |
 | ---------- | ------------------------------------------------------------------- |
 | OS         | Arch Linux + Hyprland                                               |
-| Python     | 3.14.9 in project `.venv`                                           |
+| Python     | **3.14.10** in `.venv` — always invoke `.venv/bin/python`           |
 | Packages   | opencv-python-headless 5.1.0, numpy 2.5.5, PyYAML, pytest, requests |
-| ADB        | 37.0.0p1                                                            |
-| ffmpeg     | n9.0.2 (both `ffmpeg` and `ffprobe` present)                        |
+| ADB        | 1.0.41 (platform-tools 37.x)                                        |
+| ffmpeg     | n9.0.2 (`-vsync` removed → use `--fps`, never `--every`)            |
 | CPU / RAM  | Intel i5-6200U, 4 cores, 7.2 GiB                                    |
-| scrcpy     | installed (preview only; capture path uses ADB)                     |
-| Test suite | `64 passed, 1 skipped` (`pytest tests/ -q`)                         |
+| Test suite | **328 passed, 1 skipped** offline (`tests/test_record_pipeline.py:86` skipped when ADB disconnected; 0 skips when device attached) |
 
 ---
 
-## 2. Device facts (verified on hardware)
+## 2. Device & Measured Hardware Timings
 
-Device: **itel P661N**, Android 13, serial `10608373C6104128`.
+**itel P661N**, Android 13 (non-root `uid=2000 shell`), serial
+`10608373C6104128`, model `itel_P661N`.
 
-| Fact                                                                                                                          | Evidence                                                                       |
-| ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `wm size` reports **720x1612** portrait, but MLBB renders landscape and `adb exec-out screencap -p` returns **1612x720 RGBA** | measured on every capture                                                      |
-| `screencap` yields RGBA PNG, decoded to BGR                                                                                   | `core/screen_capture.py`                                                       |
-| Screencap latency 0.4–1.3 s → practical capture rate **~1.3 fps**                                                             | `logs/capture/rec_long.log`: "101 frames in 73.8s (real 1.3 fps)"              |
-| Game package / activity                                                                                                       | `com.mobile.legends` / `com.moba.unityplugin.MobaGameUnityActivity`            |
-| Orientation flips to portrait (`mCurrentOrientation=0`) on launcher / notification shade — landscape is `1`                   | `adb shell dumpsys display`                                                    |
-| Launch without touching the game                                                                                              | `adb shell monkey -p com.mobile.legends -c android.intent.category.LAUNCHER 1` |
-
-**Rule:** always take resolution from the decoded PNG (`img.shape`), never from
-`wm size`. Position math on the wrong assumption silently breaks every ROI.
-
----
-
-## 3. What has been proven (with real frames)
-
-### 3.1 The lobby "Mulai" button
-
-- Box `(1257, 602, 276, 92)` in 1612x720.
-- Template `assets/templates/button_mulai.png`, sidecar name `button:mulai`,
-  threshold 0.85. Match scores observed: **1.00, 0.953, 0.932, 0.876**.
-- Tapping its centre enters the session; the button disappears afterwards.
-- Ticket counter sits right of a ticket icon on the same button; digit read with
-  **confidence 0.862–0.944** (`count=1`). Method: HSV mask of dark orange-brown
-  glyph pixels, connected components, digit identified by binary mask grid
-  (32x48) against `assets/templates/digits/*`.
-
-### 3.2 Order cards
-
-Tall cream cards to the **right of each customer**, not small bubbles.
-
-| Card (frame 006) | Region                  | Icon match                          | Number                   |
-| ---------------- | ----------------------- | ----------------------------------- | ------------------------ |
-| left             | x 900..1010, y 75..330  | pizza @ (931,168,58,40) conf 0.858  | 55, header "Tergesa 10%" |
-| right            | x 1150..1250, y 90..330 | pizza @ (1175,168,58,40) conf 0.865 | 50                       |
-
-### 3.3 Deadline meter (per card)
-
-Vertical meter on each card's **left edge**.
-
-| Property                       | Measured value                                            |
-| ------------------------------ | --------------------------------------------------------- |
-| track                          | y 110..278, width 11 px                                   |
-| left card                      | x 921..931                                                |
-| right card                     | x 1162..1172                                              |
-| fill colour                    | BGR (30, 208, 79)                                         |
-| read params                    | `fill_bgr=(30,208,79)`, tolerance 170, min_saturation 100 |
-| drain over 4 frames, 3 s apart | 0.953 → 0.722 → 0.491 → 0.254                             |
-
-Interpretation: **monotonic drain = urgency** (smaller = more urgent). It is a
-_fraction_, not seconds. `UNVERIFIED`: that it is literally the customer's
-patience deadline — it is the only reading that drain monotonically and it sits
-on the customer's card, but no in-game confirmation exists.
-
-### 3.4 Menu identities
-
-Six dishes (from user screenshots of the in-game menu):
-
-`Burger`, `Soda`, `Pizza` (the game spells it **"Piza"**), `Es Krim`,
-`Kentang Goreng`, `Ayam Goreng`.
-
-Harvested with `tools/harvest_menu.py` → templates named `order:<dish>` (plus
-`order:fries_row2`, `order:chicken_row2` variants). Menu icons match icons
-**inside live order cards** (pizza conf 0.858 / 0.865), so menu art generalises
-to gameplay art.
-
-Alias mapping (`BUILTIN_ALIASES` in `core/order_detector.py`): `piza→pizza`,
-`es_krim→icecream`, `kentang/kentang_goreng→fries`, `ayam/ayam_goreng→chicken`,
-`minuman/cola→soda`.
-
-### 3.5 Live sessions actually run (ticket-safe)
-
-| Run                  | Result                                          |
-| -------------------- | ----------------------------------------------- |
-| bounded 23 s (run 1) | 5 frames, orders soda×3 detected, ticket 1 → 1  |
-| bounded 23 s (run 2) | 3 customers: icecream, soda, burger             |
-| bounded 23 s (run 3) | 4 orders: burger, fries, fries_row2, pizza      |
-| passive recording    | **101 frames, 1612x720, 16.8 s, MP4 playable**  |
-| behaviour tracking   | 9 order-set changes, 21 active / 13 idle frames |
-
-### 3.6 Negative result: there is no per-machine countdown (so far)
-
-Checked on rendered frames (fryer bubbling, grill, oven, soft-serve, drink
-dispenser): **no timer number or clock icon attached to any machine.**
-
-- The two numbers on a card (e.g. `11`, `22`) are **points**, not timers.
-- The only clock on screen is the **session bar top-centre** (icon x 661..715,
-  digits x 802..829).
-- `UNVERIFIED`: whether a station shows a countdown _after_ it is tapped. The
-  machine has not been tapped with a timer ROI calibrated yet.
-
-This directly contradicts an earlier assumption ("machine shows ~3 s
-countdown"). The recording is the evidence; the assumption is retired.
-
-### 3.7 Gameplay blocker observed
-
-Frame from the passive recording shows the banner **"Bahan tidak tersedia:
-Bawang Bombai"** — the run stopped because an ingredient was unavailable. Any
-recipe model must account for ingredient shortage, not just time.
-
-### 3.8 Session timer behaviour (suspicious)
-
-Across 10 s of steady gameplay the top bar stayed at **0.90 → 0.92**.
-`UNVERIFIED`: it may be a session _progress_ bar rather than a countdown. Do not
-use `timer_ratio` as seconds until this is measured.
+| Measurement | Verified Value / Fact |
+| ----------- | --------------------- |
+| Runtime resolution | **1612×720 landscape** (`wm size` reports `720×1612` portrait — always use `img.shape`) |
+| Package / Activity | `com.mobile.legends` / `com.moba.unityplugin.MobaGameUnityActivity` |
+| PNG screencap (`adb exec-out screencap -p`) | **849–997 ms** per frame |
+| Raw screencap (`adb exec-out screencap`) | **487–574 ms** (16-byte Android 12/13+ header `[w, h, fmt, cs]`) + host fast PNG (`IMWRITE_PNG_COMPRESSION=1`) ~25–70 ms; enabled via `capture.raw_screencap: true` with auto-fallback |
+| Vision detect (`OrderDetector.detect`) | **~135 ms** per 1612×720 frame; host `decode_png` **~38 ms** |
+| Single `input tap` inside `adb shell` | **~65–75 ms** |
+| Same-button game spawn cooldown | **201–404 ms** → handled via `tap_sequence_same_point_delay_seconds: 0.28` (`<= 30 px`) vs cross-button `tap_sequence_delay_seconds: 0.12` |
+| Pizza dough respawn time | **0.15–0.20 s** (`demo-manual-20261122.mp4`, `t=52.75s→52.95s→53.10s`) |
+| Human serve drag duration | **min 234 ms, median 402 ms** across 36 real drags → `drag_duration_ms: 280` |
+| Multi-touch constraint | Non-root Android 13 ADB `input` is strictly single-pointer (`/dev/input/event*` is `root:input` + SELinux). Parallel speedup is achieved via interleaved single-shell multi-klik bursts |
+| Fast offline recording | `scrcpy` record-only reaches **29.83 fps @ 1600×720** (device drops off ADB after scrcpy restarts server → re-plug or `adb reconnect`) |
 
 ---
 
-## 4. Rules that must never be broken
+## 3. Calibrated Vision, Stations & Recipes
 
-1. **No invented mechanics.** Coordinates, recipes, and station behaviour come
-   from recorded frames or from the user. `assets/recipes/*.yaml` only cook when
-   `validated: true`; the scheduler refuses otherwise, by design.
-2. **No force-close of the game.** The user forbids it (`kill_enabled=False` by
-   default; `force_stop()` logs
-   `"force-stop refused (kill disabled by policy)"`). Recording is passive: it
-   stops capturing, it does not stop the game. The opt-in escape hatch is
-   `--bounds kill` / `kill_enabled=True`, and must be requested explicitly.
-3. **One tap at a time, only where the user allows.** Live experiments are
-   bounded, and the only sanctioned tap so far is "Mulai" in the lobby.
-4. **Never tap purchase / top-up / transaction UI.** Forbidden zones and a
-   transaction block exist in `core/action_executor.py`.
-5. **Do not claim success without evidence.** If a run produced 0 frames, say 0
-   frames.
-6. **Ask before spending a resource.** Each session costs a ticket; a failed run
-   still burns one (one was burned by a bug — see §8).
+### 3.1 Orders, Deadlines & Drop Targets (`assets/profiles/itel_p661n_1612x720.yaml`)
 
----
+- **Six dishes** (`assets/recipes/{burger,chicken,fries,icecream,pizza,soda}.yaml`,
+  all `validated: true`, `duration_hint: 1.7`; `example_burger.yaml` remains
+  `validated: false`): `burger`, `soda`, `pizza` (in-game **"Piza"**),
+  `icecream` (**"Es Krim"**), `fries` (**"Kentang Goreng"**), `chicken`
+  (**"Ayam Goreng"**).
+- **Order cards** span 2 columns × max 2 rows (`dx > card_width` with y-band);
+  `canonical_item()` strips `_row2` before alias lookup.
+- **Deadline meters** (vertical green bar `BGR (30, 208, 79)`, fraction `0..1`,
+  not seconds): `slot_0 (673, 110, 11, 169)`, `slot_1 (921, 110, 11, 169)`,
+  `slot_2 (1162, 110, 11, 169)`.
+- **Serve drag drop targets** (36/36 real drags in `demo-manual-20261122.mp4`):
+  `slot_0 (590, 230)`, `slot_1 (840, 225)`, `slot_2 (1068, 228)`.
+- **Forbidden top-up `'+'` zones** (hard-blocked by `SafetyGuard`):
+  coins `(1165, 17, 34, 33)`, cash `(1303, 16, 33, 34)`, ticket `(1445, 16, 34, 33)`.
 
-## 5. Architecture (module map)
+### 3.2 Six-Station / Seven-Slot Kitchen (`core/kitchen_detector.py`)
 
-| Module                      | Responsibility                                                                        |
-| --------------------------- | ------------------------------------------------------------------------------------- |
-| `core/types.py`             | `Point`, `Box`, `Detection`, `FrameRecord`, `GameObservation`                         |
-| `core/timing.py`            | `Clock`, `RateLimiter`, `hash_bytes`                                                  |
-| `core/config.py`            | `DEFAULT_CONFIG`, YAML load, dot-path access                                          |
-| `core/adb_controller.py`    | `adb devices`, screencap, tap, swipe, `FakeRunner` for tests                          |
-| `core/screen_capture.py`    | `AdbCapture`, PNG decode/encode, `diff_score`                                         |
-| `core/recorder.py`          | session recording + `ReplayCapture` (frames.jsonl)                                    |
-| `core/layout_profile.py`    | ROIs, anchors, scaling to any resolution, forbidden zones                             |
-| `core/vision_engine.py`     | `TemplateLibrary`, multiscale matching, `measure_progress_station`, `TemporalTracker` |
-| `core/card_meter.py`        | `read_vertical_meter` (deadline meters), hue/BGR modes                                |
-| `core/countdown.py`         | `digit_countdown` (OCR-free digit matching), `ProgressDrain`                          |
-| `core/order_detector.py`    | customers, order cards (multi-item + quantity), canonical dish keys, stations, shortage banners |
-| `core/recipe_engine.py`     | recipe schema, validation gate, execution plan                                        |
-| `core/cooking_scheduler.py` | deterministic priority scheduler: station compatibility, per-slot busy, capacity, shortages |
-| `core/shop_state.py`        | read-only ShopObservation → ShopState → CookConstraints; recommendations never buy    |
-| `core/action_verification.py` | semantic serve proof from order-card deltas (never a screen diff)                    |
-| `core/state_machine.py`     | loop: observe → decide → act → verify, recovery, metrics, serve confirmation          |
-| `core/decision_engine.py`   | action selection + Jev arbitration for ambiguous states                               |
-| `core/jev_client.py`        | provider A/B adapter, rate limit, cache, validation, fallback                         |
-| `core/action_executor.py`   | guarded tap/swipe, screen-change verification, dedupe                                 |
-| `core/presentation.py`      | debug overlay / preview                                                               |
-| `core/entry_gate.py`        | detect + tap the lobby "Mulai" button                                                 |
-| `core/ticket_guard.py`      | ticket reading, bounded/passive sessions, watchdog                                    |
+Calibrated at `1612×720` against `assets/reference/real_session/frame_kitchen_empty.png`
+(scales proportionally to any landscape frame).
 
-### Tools
+- **`in_kitchen` gate:** median mean-abs-diff across 3 static landmarks `< 16.0`
+  AND left fryer oil red mean `>= 215.0`.
+- **Green progress dial detector:** HSV `H∈[45,78], S>=140, V>=120`, threshold `>= 35 px`.
 
-| Tool                                                    | Purpose                                                 |
-| ------------------------------------------------------- | ------------------------------------------------------- |
-| `tools/record_video.py`                                 | bounded/passive MP4 recording via ADB→ffmpeg            |
-| `tools/extract_frames.py`                               | ffmpeg frame extraction (`--fps`, `--every`)            |
-| `tools/track_behavior.py`                               | decode a clip, per-frame detections + activity timeline |
-| `tools/capture_bounded.py`                              | 23 s ticket-safe capture with detection per frame       |
-| `tools/test_countdown_press.py`                         | countdown-gated single press test                       |
-| `tools/read_ticket.py`                                  | read the lobby ticket counter                           |
-| `tools/zoom_crop.py`                                    | crop + upscale a region for visual inspection           |
-| `tools/harvest_menu.py`                                 | harvest dish icons from menu screenshots                |
-| `tools/probe_meter.py`, `tools/probe_meter_geometry.py` | deadline meter measurement                              |
-| `tools/calibrate.py`, `tools/calibrate_real.py`         | interactive / real-frame calibration                    |
-| `tools/record_session.py`, `tools/replay_session.py`    | offline record & replay                                 |
-| `main.py`                                               | `doctor`, `record`, `run`, `calibrate`, `replay`        |
+| Station ID | Capacity / Geometry | Action Coordinates (1612×720) & Rules |
+| ---------- | ------------------- | ------------------------------------- |
+| `soda` | 3 cups + 3 dials | Tap `(280, 310)` × empty cups (`diff>=25.0` ready) |
+| `icecream` | 3 cones + 3 dials | Tap `(225, 450)` × empty cones (`diff>=25.0` ready) |
+| `fryer_chicken` | L basket (`oil_g < 182.5`) + 2 plates | Ready: lift `(408, 550)` → reload `(412, 652)`; Idle: `(412, 652)` |
+| `fryer_fries` | R basket (`oil_g < 190.0`) + 2 cartons | Ready: lift `(495, 550)` → reload `(492, 658)`; Idle: `(492, 658)` |
+| `oven` | 2 dough prep slots + **3 baking shelves** | Alternating onion `(682, 388)` → sausage `(682, 464)` (`saus_px >= 850` separates onion rim `574` from sausage `1047–1186`) → load doughs `(805, 385)` / `(805, 462)`; fills all 3 shelves (`empty_shelves=3` emits 9 taps) |
+| `grill` | 4 grates + 4 dials | Raw patty tap `(1305, 565)`; lifts cooked patties onto waiting buns and reloads empty grates |
+| `plateprep` | 4 burger plates | `4×` bun `(1115, 570)` + alternating `4×` lettuce `(1140, 390)` ↔ tomato `(1140, 452)` |
+
+- **`recreate_sequences`:** emitted per dish (`soda`, `icecream`, `chicken`,
+  `fries`, `pizza`, `burger`) on `KitchenSnapshot` / `GameObservation` (not
+  forwarded to JEV prompts) for immediate post-serve replenishment.
+- **Deliberate legacy contracts preserved:** `core/fryer_state.py` never emits
+  `cooking`/`ready` (`FILL_DELTA=5.5`, `idle`/`occupied` only, see
+  `docs/state_evidence_fryer.md`); `core/countdown.py` remains unwired.
 
 ---
 
-## 6. Current state — honest ledger
+## 4. Navigation, HUD Ticket Guard & Orchestration
 
-### Works
+### 4.1 `core/game_navigator.py`
 
-- ADB connection, screencap, tap, game launch.
-- Lobby detection + Mulai tap + ticket reading.
-- Menu/order identification from live frames (6 dishes + aliases).
-- Deadline meter measurement on order cards.
-- Ticket-safe bounded sessions (watchdog, passive mode, no force-close).
-- Recording → ffmpeg extraction → behaviour tracking.
-- 162 tests green, including real-frame regression tests.
-- Multi-item order cards (`OrderItem` with quantity/remaining) and shortage detection.
-- Scheduler honours recipe→station compatibility, per-slot busy state, verified
-  station capacity, locked food and round length; repeated failures back off.
-- Serve is only counted when the customer's card actually changes (semantic
-  proof, `core/action_verification.py`) — a screen diff is never enough.
-- Shop intelligence is read-only and provenance-gated (`local_screenshot` only);
-  nothing is purchasable from code.
-- Detection is ~19x faster after fixing `detect_any(names=[])` (full-frame scan)
-  and pointing `vision.profile_path` at the measured profile:
-  1378 ms → 127 ms per frame on stored 1612x720 frames.
+Screenshot-driven state machine (`APP_CLOSED → APP_LAUNCHING → LOBBY →
+EVENT_MENU / UNDERSEA_RESTAURANT → GAMEPLAY_CONFIRMED`, plus `INVITE_POPUP` and
+`ROUND_END`), strictly fail-closed on unknown screens.
 
-### Does not work yet
+- **Lobby settle:** waits `lobby_settle_seconds: 5.0` so delayed login/promo
+  popups appear before tapping Event.
+- **Dual popup closing:** handles both circular X (`nav:popup_close`) and white
+  promo X (`nav:popup_close_promo`) plus dimmed-overlay brightness heuristic
+  (because CCOEFF `nav:event` stays `0.999` through a dimmed popup).
+- **Friend invite & round end:** declines friend invites (`nav:invite_decline`)
+  and confirms the post-round `Tagihan` screen (`nav:round_confirm`).
+- **Dual gameplay clock:** detects gameplay via either white
+  `nav:gameplay_clock` or pink `nav:gameplay_clock_pink` (`>= 0.85`).
+- **Ticket spend gate:** `navigator.allow_ticket_spend: false` by default;
+  tapping `button:mulai` requires explicit caller opt-in.
 
-| Gap                                                                          | Why it blocks                                                               |
-| ---------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `assets/profiles/default.yaml` is UNCALIBRATED (`base_width: 0`, `rois: {}`) | only the partial `itel_p661n_1612x720.yaml` exists; `vision.profile_path` now points at it |
-| No `station:*` templates                                                     | station detection returns 0 stations on live frames                         |
-| No countdown ROI (`timer:<station>` anchors)                                 | "almost ready" gating unproven                                              |
-| No validated recipe                                                          | scheduler refuses to cook                                                   |
-| No `shortage:*` template                                                     | the banner is modelled but cannot be detected yet                           |
-| No `product:*` template under a station                                       | `COLLECT_READY_ITEM` cannot fire on live frames                             |
-| No shop screenshot                                                           | `ShopState` is empty, so no constraints apply and no recommendation is possible |
-| Capture rate ~1.3 fps                                                        | too slow for reaction-driven play; needs scrcpy or `screenrecord` path      |
-| `timer_ratio` meaning                                                        | likely progress, not seconds                                                |
-| `--every N` extraction                                                       | `-vsync` removed in ffmpeg n9 → use `--fps`                                 |
+### 4.2 `core/ticket_guard.py`
 
-### Not implemented on purpose
+- `read_ticket_from_image()` reads multi-digit ticket balance from top-right HUD
+  (`HUD_ICON_SEARCH (1320,0,90,70)`, `HUD_DIGITS_BOX (1378,20,67,26)`), gated by
+  `ticket_icon` (`HUD_ICON_THRESHOLD=0.85`, `HUD_ICON_MIN_BRIGHTNESS=75.0`) and
+  digit correlation (`HUD_DIGIT_THRESHOLD=0.70`) against `assets/templates/hud_digits/*`.
+- **Touching-digit sub-split:** oversized digit-height components (`cw > max_w`)
+  are re-thresholded at `(195, 205, 215)` so bright ocean glare bridging two
+  digits (e.g. `"44"`, 1 px bridge at gray `184`) splits cleanly (`[0.913, 0.945]`)
+  without relaxing any fail-closed gate.
+- `kill_enabled=False` by policy: `force_stop()` refuses and logs instead of
+  killing the game (force-stopping still burns a ticket).
 
-- Any tap inside the minigame is disabled until a station is calibrated and the
-  user asks for it.
-- Jev decisions stay off (`jev.enabled: false`) with no API key present.
+### 4.3 `core/session_orchestrator.py`
+
+Runs `navigate (no spend) → read HUD ticket balance → safety gates (dry_run /
+tickets > 0 / validated_recipes > 0) → tap Mulai → gameplay round → confirm
+Tagihan → repeat` via `main.py play`.
 
 ---
 
-## 7. Known pitfalls (each one cost real time)
+## 5. Scheduling, Execution & Hybrid Codiv JEV
 
-1. `detect_any(names=...)` must match names **exactly**; a `product:*` query
-   once ran `station:*` templates and produced bogus products.
-2. Template **file names are not labels** — only sidecar JSON `name` fields with
-   a semantic prefix (`order:`, `station:`, `product:`, `customer`) count.
-3. Multiscale duplicates: IoU is useless across scales (0.9x vs 1.0x overlaps
-   ~0.8). Dedupe by centre distance ≤ 0.45 × min box side.
-4. Bubble→card matching: nearest icon **above** the card (`dy ≥ 0`,
-   `dy ≤ 4 × card height`), each icon consumed once.
-5. `screen_capture.py` must never import `order_detector` (import cycle);
-   pure-CV modules (`card_meter.py`) import only `types`.
-6. `read_ticket()` must return `TicketReading(None, 0.0)` — never raise — when
-   the button region is off-screen (portrait, launcher). A crash here killed a
-   whole recording before frame 1.
-7. `TicketGuard.poll_until` calls its body as `body(deadline=...)`; a wrapper
-   with a different signature raises `TypeError` at run time. `margin` (default
-   0.3 s) is subtracted before the first check, so windows shorter than the
-   margin run **zero** iterations.
-8. ffmpeg needs `-movflags +faststart -flush_packets 1`, otherwise killing the
-   recorder leaves an MP4 with no moov atom and **unreadable** (4.7 MB of data
-   lost this way).
-9. Screencap occasionally returns a truncated PNG
-   (`libpng error: PNG input buffer is incomplete`); handle it and continue
-   rather than aborting a session.
-10. `pkill -f <pattern>` matches the invoking shell too — it can kill your own
-    command.
+### 5.1 Priority Scheduler (`core/cooking_scheduler.py`)
 
----
+1. **Collect ready (`COLLECT_READY_ITEM`):** when 2+ stations (`fryer_chicken`,
+   `fryer_fries`, `grill`) are `ready`, `_collect_ready_action()` batches all
+   collects first, then round-robin interleaved reloads in one shell burst.
+2. **Serve ready (`SERVE_CUSTOMER`):** picks matching customer with lowest
+   deadline; verifies serve semantically via customer order-card deltas
+   (`core/action_verification.py`). Sets `skip_recreate=True` when
+   `session_remaining < 4.0`.
+3. **Opening multi-klik burst (`opening_prep: true`):** `_interleave_opening_burst()`
+   combines all 7 opening stations (`soda×3, icecream×3, grill×4, bun×4,
+   lettuce×4, tomato×4, fryer_chicken×1, fryer_fries×1, 3 pizzas`) into **ONE
+   33-tap burst** with zero consecutive same-button taps (`>30 px` apart) and a
+   ~2 s natural gap before pizza #3. Yields if any customer has
+   `deadline_fill <= 0.35`.
+4. **Deadline rescue / idle station / proactive prep:** cooks missing dishes and
+   tops up partially empty stations (`proactive_prep: true`).
 
-## 8. Incidents worth remembering
+### 5.2 Execution & Latency (`core/action_executor.py`, `core/adb_controller.py`, `core/state_machine.py`)
 
-- **Burned ticket**: a recording run was killed mid-way. The kill path had a
-  force-stop in `finally`, which fired first, and the MP4 had no moov atom, so
-  the ticket was spent for 0 usable frames. Fix: force-stop is opt-in, MP4 is
-  crash-safe, and `read_ticket` no longer crashes on portrait frames.
-- **False assumption retired**: "machines show a ~3 s countdown" was assumed and
-  built into `core/countdown.py`, then disproved by recording (§3.6). The code
-  stays (it is harmless and useful _if_ a timer ROI is ever found) but nothing
-  depends on it.
-- **Misleading filename**: `game_01.png` actually contained the lobby; renamed
-  to `lobby_02.png`. Always confirm frame content before naming it.
+- **Immediate `recreate_on_serve` (`config.yaml: runtime.recreate_on_serve: true`,
+  code default `False`):** executes `adb.drag_and_tap_sequence()` — serve drag +
+  `80 ms` pause + dish recreate taps in ONE `adb shell` invocation — after
+  validating every single tap coordinate through `SafetyGuard.check_point()`.
+  Post-serve settle drops to `action_settle_seconds: 0.15` when combined.
+- **Observation prefetch cache (`core/state_machine.py`):** caches
+  `_prefetched_observation` alongside `_prefetched_frame` after `_confirm_serve()`,
+  eliminating duplicate ~135 ms `OrderDetector.detect()` calls on consecutive ticks.
+- **Current tuned `config.yaml` knobs:** `tick_seconds: 0.02`,
+  `action_settle_seconds: 0.15`, `drag_duration_ms: 280`,
+  `tap_sequence_delay_seconds: 0.12`, `tap_sequence_same_point_delay_seconds: 0.28`,
+  `recreate_on_serve: true`, `capture.raw_screencap: true`, `scheduling.opening_prep: true`.
 
----
+### 5.3 Hybrid Codiv JEV (`core/jev_client.py`, `core/decision_engine.py`)
 
-## 9. Open questions (need the user or a recording)
-
-1. What visual cue tells a human "press the machine now"? (bubbling stops? item
-   pops up? card changes?) — this is the §3.6 blocker.
-2. Which machine makes which dish, and in what order do ingredients get added?
-3. How does the game handle an unavailable ingredient — is there a substitute?
-4. Is the top bar a countdown or a progress bar?
-5. Does the deadline meter map linearly to seconds?
+- **Providers (`config.yaml`):** `codiv` (`openjev-latest`,
+  `https://api.codiv.ai/v1/systemone`) and `codiv-visual` (`diffusiongemma-26b`,
+  `https://api.codiv.ai/v1/chat/completions`), authenticated via `CODIV_API_KEY`
+  in `.env` (gitignored). Local guard: `max_requests_per_minute: 60`,
+  `min_seconds_between_requests: 0.5`, `cache_ttl_seconds: 6.0`.
+- **Smart skip in `DecisionEngine`:** skips JEV on `anticipate`, `opening_prep`,
+  and `choose_serve_target` whenever all matching customers have reliable
+  deadlines (`conf >= 0.5`) with clear urgency margin (`fills[1] - fills[0] > 0.08`).
+  Consults JEV only on ties (`<= 0.08`), unreadable deadlines, or ambiguous station picks.
 
 ---
 
-## 10. How to run things
+## 6. Verified Live E2E Benchmarks (90 s Rounds on itel P661N)
+
+All runs executed via `main.py play --live --yes --max-rounds 1` with user
+approval on `10608373C6104128` (tickets progressed `47 → 43`):
+
+| Trial | Configuration / Milestones | Rank | Pesanan | Item | Tergesa | Pendapatan | Verified Serves & Notes |
+| ----- | -------------------------- | ---- | ------- | ---- | ------- | ---------- | ----------------------- |
+| **#1** | Initial live cooking pipeline | `TOP 54.7%` | 7 | 7 | 3 | 153 | `8/16` JEV fallbacks (old low RPM cap) |
+| **#2** | Codiv RPM fix (`60 RPM`) | `TOP 47.9%` | 8 | 8 | 2 | 221 | `8/8` JEV ok, `0` fallbacks; tickets `46 → 45` |
+| **#3** | Same-button `0.28s` cooldown, pizza alternating, burger `4×`, opening full-fill | `TOP 31.8%` | 15 | 16 | 3 | 436 | `5/5` JEV ok, `0` fallbacks; **17** verified serves (`4 burger, 4 pizza, 3 soda, 3 fries, 2 icecream, 1 chicken`); tickets `45 → 44` |
+| **#4** | **33-tap interleaved multi-klik**, multi-collect, **3-pizza oven**, HUD `"44"` split | `TOP 33.5%` | 14 | 17 | 2 | 407 | `6/6` JEV ok, `0` fallbacks; `1` `n=33` opening burst in `7.655 s`, `n=12` & `n=4` multi-collects, 3rd oven shelf `[754, 666]` serve + `n=9` refill proven; **18** verified serves (`6 soda, 4 burger, 3 pizza, 3 fries, 2 icecream`); `0` single taps; tickets `44 → 43`; unlocked `"Pemilik"` popup |
+| **#5** | **NOT YET RUN:** `recreate_on_serve` + `raw_screencap` + JEV clear-deadline skip + obs cache + `tick=0.02 / settle=0.15 / drag=280ms` | — | — | — | — | — | Pending ADB reconnect + dismissing `"Pemilik"` popup on phone (`43` tickets) |
+
+---
+
+## 7. Hard Safety Constraints (Policy)
+
+1. **`runtime.dry_run: true`** and **`navigator.allow_ticket_spend: false`** stay
+   default in `config.yaml`. Never enable `--live` without explicit user consent
+   in the current session.
+2. **Never force-close MLBB** (`kill_enabled=False` in `TicketGuard`).
+3. **Never tap purchase / top-up / diamond / confirm payment UI.** `SafetyGuard`
+   and `forbidden` boxes in `itel_p661n_1612x720.yaml` stay enforced on every
+   tap and tap sequence (including `recreate_on_serve`).
+4. **Ask before spending any ticket.**
+5. **Never push to `main` or merge PR #2.** All work stays on
+   `impl/undersea-agent-core`.
+6. **Never read, print, or commit secrets or local artefacts:** `.env`,
+   `.env.*`, `logs/`, `SESSION.md`, videos.
+
+---
+
+## 8. Recurring Pitfalls (Do Not Re-Introduce)
+
+1. Always call `.venv/bin/python`; system `python` lacks `numpy`.
+2. Take resolution from `img.shape`, never `wm size`.
+3. Template file names are not labels — only sidecar JSON `name` fields with
+   semantic prefixes (`order:`, `station:`, `product:`, `nav:`, `button:`) count.
+4. `detect_any(names=...)` must match exact names; multiscale dedupe uses centre
+   distance `<= 0.45 × min(w, h)`, not IoU.
+5. Card→icon mapping uses `dx > card_width` with y-band; `canonical_item()`
+   strips `_row2` before alias lookup.
+6. `core/screen_capture.py` must never import `order_detector` (import cycle).
+7. `nav:event` stays `0.999` behind dimmed popups (CCOEFF is brightness-invariant)
+   → keep popup-X + clock + dim-patch order in `GameNavigator.observe()`.
+8. Same-button taps faster than `~200 ms` are dropped by the game (`0.28 s` delay
+   or cross-button interleaving is required).
+9. `ffmpeg` n9 removed `-vsync` → use `--fps`, not `--every`; keep
+   `-movflags +faststart -flush_packets 1` when recording MP4s.
+10. `pkill -f <pattern>` can match its own invoking shell.
+11. `EntryGate` returns `entry_confirmed` in dry-run without tapping (`detail="dry run: no input sent"`). This is deliberate — verify gameplay from frames.
+
+---
+
+## 9. Next Immediate Step
+
+1. Reconnect itel P661N (`10608373C6104128`) via USB and confirm `adb devices`
+   shows `device` state + dismiss the `"Selamat! Kamu mendapatkan Pemilik"` popup
+   if still visible.
+2. Run `.venv/bin/python main.py doctor` and `.venv/bin/python main.py play --dry-run`
+   to verify raw screencap and HUD ticket balance (`43`) live on hardware.
+3. With user approval (spends 1 ticket), run **Live Trial #5**:
+   `.venv/bin/python main.py play --live --yes --max-rounds 1`
+   to benchmark `recreate_on_serve` + `raw_screencap` + JEV skip + obs cache and
+   inspect `logs/session-*.log` + `logs/actions-*.jsonl` for remaining bottlenecks
+   toward `90%+` order completion (minimal fleeing customers).
+
+---
+
+## 10. Quick Commands
 
 ```bash
 cd ~/Projects/mlbb-cooking-agent
-source .venv/bin/activate
 
-pytest tests/ -q                      # 64 passed, 1 skipped
+# Full test suite (always verify before committing)
+.venv/bin/python -m pytest -rs -q
 
-python main.py doctor                 # device + template + recipe status
+# Environment, ADB, templates & recipes check
+.venv/bin/python main.py doctor
 
-# ticket-safe passive recording (never force-closes the game)
-python tools/record_video.py --seconds 60 --fps 6 --no-tap --out logs/capture/x.mp4
+# Check Codiv JEV config / live read-only ping
+.venv/bin/python main.py jev-check --ping
 
-# bounded capture with per-frame detection
-python tools/capture_bounded.py --seconds 23
+# Safe read-only dry-run (0 taps, 0 tickets)
+.venv/bin/python main.py play --dry-run
 
-# extract + analyse
-python tools/extract_frames.py logs/capture/x.mp4 --fps 2 --out logs/frames/x
-python tools/track_behavior.py logs/capture/x.mp4 --every 3 --out logs/analysis/x
+# Live single round (ONLY with explicit user consent — spends 1 ticket)
+.venv/bin/python main.py play --live --yes --max-rounds 1
+
+# Offline replay / audits (no device, no ticket)
+.venv/bin/python tools/replay_session.py logs/recordings/rec-20261122-132141
+.venv/bin/python tools/harvest_stations.py logs/recordings/rec-20261122-124750
+.venv/bin/python tools/harvest_products.py logs/recordings/rec-20261122-132141
 ```
 
----
+## 11. Documentation Index
 
-## 11. Wiki index
-
-| Page                                     | Content                                        |
-| ---------------------------------------- | ---------------------------------------------- |
-| `docs/wiki/01-device-and-adb.md`         | device, ADB recipes, orientation traps         |
-| `docs/wiki/02-vision-and-templates.md`   | matching, template policy, confidence          |
-| `docs/wiki/03-orders-and-menu.md`        | cards, dishes, aliases, deadline meter         |
-| `docs/wiki/04-stations-and-recipes.md`   | station status, recipe schema, validation gate |
-| `docs/wiki/05-ticket-guard.md`           | ticket safety, passive vs kill, watchdog       |
-| `docs/wiki/06-recording-and-analysis.md` | record → extract → track pipeline              |
-| `docs/wiki/07-decisions-and-jev.md`      | scheduler, state machine, Jev adapter          |
-| `docs/wiki/08-testing.md`                | test layout, real-frame fixtures, fakes        |
-| `docs/wiki/09-roadmap-and-gaps.md`       | what to build next, in order                   |
-| `docs/wiki/10-glossary.md`               | Indonesian↔English UI terms                    |
-| `docs/wiki/11-2026-gameplay-knowledge.md`| evidence grades for 2026 gameplay claims      |
-| `docs/wiki/12-shop-and-upgrades.md`      | shop/upgrade research and its limits          |
-| `docs/wiki/13-shop-state.md`             | read-only ShopState → CookConstraints         |
-| `docs/wiki/14-serving-and-verification.md`| why a serve needs card proof                 |
-| `docs/wiki/15-performance-baseline.md`   | measured offline decode+detect benchmark      |
+- `AGENTS.md` — rules, safety policy, perception & git conventions
+- `PROGRESS.md` — GameNavigator live verification report (2026-11-22)
+- `docs/state_evidence_fryer.md` — fryer occupancy raw evidence (10/10 transitions)
+- `docs/state_evidence_products.md` — finished-dish sprite post-collection analysis
+- `docs/superpowers/specs/2026-11-22-tahap1-hybrid-jev-navigation-design.md` — Tahap 1 hybrid JEV & navigation spec
+- `docs/wiki/01-device-and-adb.md` … `docs/wiki/16-offline-ui-calibration.md` — topic guides
