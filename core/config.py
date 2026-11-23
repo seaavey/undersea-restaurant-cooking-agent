@@ -50,10 +50,35 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "temporal_min_hits": 2,
     },
     "capture": {
+        # adb | adb_raw | adb_png | scrcpy
+        # adb      : raw screencap when capture.raw_screencap is true, else PNG
+        # adb_raw  : force the raw (uncompressed RGBA) screencap path
+        # adb_png  : force the PNG screencap path
+        # scrcpy   : persistent H.264 stream, decoded in the background (opt-in)
         "backend": "adb",
+        "raw_screencap": True,
         "recording_dir": "logs/recordings",
         "scrcpy_path": "scrcpy",
         "scrcpy_port": 27183,
+        "async_capture": False,
+        "scrcpy": {
+            "max_fps": 30,
+            "video_bit_rate": "8M",
+            "video_codec": "h264",
+            "ffmpeg_path": "ffmpeg",
+            "startup_timeout_seconds": 10.0,
+        },
+        "buffer": {
+            # Capacity 1 = "newest frame only": older pending frames are dropped.
+            "capacity": 1,
+            # Host-side residence age above which a streamed frame is refused.
+            # null disables the check (correct for on-demand ADB capture).
+            "max_frame_age_seconds": 0.75,
+        },
+        "fallback": {
+            "enabled": False,
+            "provider": "adb_raw",
+        },
     },
     "recipes": {
         "dir": "assets/recipes",

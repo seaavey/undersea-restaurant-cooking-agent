@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 
 @pytest.fixture
@@ -18,4 +19,4 @@ def np():
 
 @pytest.fixture
 def project_root() -> Path:
-    return Path(__file__).resolve().parents[1]
+    return ROOT

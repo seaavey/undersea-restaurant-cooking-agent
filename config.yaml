@@ -51,10 +51,55 @@ vision:
   kitchen_baseline_path: assets/reference/real_session/frame_kitchen_empty.png
 
 capture:
-  backend: adb                # adb | scrcpy
+  # adb | adb_raw | adb_png | scrcpy
+  #   adb      raw screencap when raw_screencap is true, else PNG (the default,
+  #            and what every previous session used)
+  #   adb_raw  force the raw RGBA screencap path   (~0.49-0.57 s/frame measured)
+  #   adb_png  force the PNG screencap path        (~0.85-1.00 s/frame measured)
+  #   scrcpy   persistent H.264 stream, decoded off-thread by ffmpeg (OPT-IN;
+  #            real-device measured: c2d p95 244 ms vs adb_raw 1001 ms, but
+  #            173% CPU. See docs/performance/real-device-validation.md)
+  backend: adb
   raw_screencap: true
   recording_dir: logs/recordings
   scrcpy_path: scrcpy
+
+  # scrcpy provider only. Never sends input (--no-control is always passed).
+  #
+  # MEASURED on the itel P661N (2026-11-23): the device's MediaCodec encoder
+  # aligns surface width to a multiple of 16, so a 1612x720 display streams as
+  # **1600x720** at every --max-size. The provider reads the real geometry from
+  # ffmpeg and declares meta["display_size"], so taps are mapped, not assumed.
+  # Do not "fix" the frame size to 1612 by hand: that shears every frame.
+  scrcpy:
+    # Device encoder rate. 30 is the value measured under quiet host conditions
+    # (c2d p50 ~136-142 ms). Lowering it was tested but could not be separated
+    # from CPU contention, so it is not changed without a clean measurement.
+    max_fps: 30
+    video_bit_rate: 8M
+    video_codec: h264
+    ffmpeg_path: ffmpeg
+    startup_timeout_seconds: 10.0
+
+  # Latest-frame-only delivery. capacity: 1 = newest frame wins, older pending
+  # frames are dropped instead of queued.
+  buffer:
+    capacity: 1
+    # Host-side residence age above which a streamed frame is REFUSED (the agent
+    # will not act on it). null disables the check, which is correct for ADB
+    # because a screencap read during the call cannot be stale by construction.
+    # 0.75 s is ~22 frames at 30 fps: generous enough for a slow tick, tight
+    # enough that a stalled stream fails closed within one action.
+    max_frame_age_seconds: 0.75
+
+  # opt-in: poll the chosen backend in a thread so capture overlaps vision
+  async_capture: false
+
+  # Explicit, observable provider fallback: scrcpy -> adb_raw. Every switch is
+  # logged and recorded in the run's events (never silent degradation).
+  fallback:
+    enabled: false
+    provider: adb_raw
 
 recipes:
   dir: assets/recipes
