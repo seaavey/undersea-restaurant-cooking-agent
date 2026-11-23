@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .geometry import CoordinateError, FrameMapper
-from .screen_capture import decode_png, diff_score, encode_png, frame_image
+from .screen_capture import decode_png, diff_score, encode_png, frame_image, image_size
 from .types import Box, Point
 
 # --------------------------------------------------------------------- states
@@ -224,8 +224,10 @@ class GameNavigator:
         launcher: Callable[[], None] | None = None,
         visual_advisor: Any = None,
         ticket_reader: Callable[[], Any] | None = None,
+        journal=None,
     ):
         cfg = config or {}
+        self.journal = journal
         self.controller = controller
         self.capture = capture
         self.engine = engine
@@ -333,6 +335,11 @@ class GameNavigator:
             except Exception:
                 return ""
         if not png:
+            return ""
+        try:
+            image_size(png)
+            decode_png(png)
+        except ValueError:
             return ""
         self._shot_index += 1
         path = self.shot_dir / f"{self._shot_index:03d}_{tag}.png"
@@ -564,7 +571,16 @@ class GameNavigator:
             self._steps.append(step)
             return state_before, "dry run: no input sent"
 
-        self.controller.tap(mapped.x, mapped.y)
+        action_id = None
+        if self.journal is not None and action in {"TAP_MULAI", "CONFIRM_ROUND_END"}:
+            try:
+                action_id = self.journal.tap_irreversible(action, self.controller.tap, mapped.x, mapped.y)
+            except (OSError, RuntimeError) as exc:
+                step.error = str(exc)
+                self._steps.append(step)
+                return state_before, f"refused: {exc}"
+        else:
+            self.controller.tap(mapped.x, mapped.y)
         step.tapped = True
         self.logger("navigator", {"action": action, "tap": mapped.as_tuple(),
                                   "frame_point": point.as_tuple(),
@@ -573,6 +589,9 @@ class GameNavigator:
         after_state, after_img, after_png, _ = self._wait_for_state(
             wanted, self.clock() + (timeout or self.transition_timeout))
         step.state_after = after_state
+        if action_id and (after_state == GAMEPLAY_CONFIRMED if action == "TAP_MULAI"
+                          else after_state in {UNDERSEA_RESTAURANT, EVENT_MENU, LOBBY}):
+            self.journal.note_verified(action_id, action, True, reason=after_state)
         # Compare the IMAGES, not the PNG bytes. A streaming provider returns
         # `png=b""` with the pixels in `bgr`, so `diff_score(png, after_png)`
         # raised `!buf.empty()` from cv2.imdecode — and it did so *after* the tap
@@ -604,7 +623,7 @@ class GameNavigator:
                     point=point.as_tuple() if point else None,
                     timestamp=time.time())
         step.signals = {k: v.confidence for k, v in self.observe(img)[1].items()}
-        step.before_shot = self._save(png, f"{state.lower()}_{action}")
+        step.before_shot = self._save(png if png else img, f"{state.lower()}_{action}")
         step.error = "dry run: no input sent"
         self._steps.append(step)
         result.status = "dry_run"
@@ -751,7 +770,8 @@ class GameNavigator:
                     confirm_sig, ROUND_END, "CONFIRM_ROUND_END",
                     "round-end Tagihan clipboard matched; confirm to return to entry page",
                     img, frame.png,
-                    {UNDERSEA_RESTAURANT, EVENT_MENU, LOBBY, INVITE_POPUP, "POPUP"},
+                    ({UNDERSEA_RESTAURANT, EVENT_MENU, LOBBY} if self.journal is not None else
+                     {UNDERSEA_RESTAURANT, EVENT_MENU, LOBBY, INVITE_POPUP, "POPUP"}),
                     meta=getattr(frame, "meta", None))
                 result.final_state = new_state
                 if note.startswith("refused") or new_state in {"STOPPED", "UNKNOWN"}:
@@ -862,9 +882,13 @@ class GameNavigator:
                             result.status = "failed"
                             result.detail = "ticket balance unknown; Mulai tap refused"
                             return self._finish(result)
-                        if reading.count <= 0:
+                        if reading.count <= 0 or getattr(reading, "affordable", None) is False:
                             result.status = "no_tickets"
-                            result.detail = "ticket balance is 0; Mulai tap refused"
+                            result.detail = "ticket balance below round cost; Mulai tap refused"
+                            return self._finish(result)
+                        if self.journal is not None and getattr(reading, "affordable", None) is not True:
+                            result.status = "failed"
+                            result.detail = "round cost unknown; Mulai tap refused"
                             return self._finish(result)
                     # Undersea must NOT be a wanted target: the page stays drawn
                     # while the session loads, so accepting it reports "reached
@@ -873,19 +897,20 @@ class GameNavigator:
                     new_state, note = self._tap_and_verify(
                         signals["button:mulai"], UNDERSEA_RESTAURANT, "TAP_MULAI",
                         "ticket spend explicitly authorised by the caller",
-                        img, frame.png, {GAMEPLAY_CONFIRMED, ENTRY_SCREEN, INVITE_POPUP},
+                        img, frame.png,
+                        ({GAMEPLAY_CONFIRMED} if self.journal is not None else
+                         {GAMEPLAY_CONFIRMED, ENTRY_SCREEN, INVITE_POPUP}),
                         meta=getattr(frame, "meta", None))
                     result.final_state = new_state
-                    if new_state == INVITE_POPUP:
+                    if new_state == INVITE_POPUP and self.journal is None:
                         continue
                     if new_state == GAMEPLAY_CONFIRMED:
                         result.status, result.reached = "reached", True
                         result.gameplay_proven = True
                         result.ticket_spent = True
                         result.detail = "in-game session confirmed by the clock badge"
-                    elif new_state == ENTRY_SCREEN:
+                    elif new_state == ENTRY_SCREEN and self.journal is None:
                         result.status = "entry_ready"
-                        result.ticket_spent = True
                         result.detail = "Mulai accepted; loading the session"
                     else:
                         result.status, result.detail = "failed", note
@@ -925,7 +950,7 @@ class GameNavigator:
 
 def build_navigator(config, controller, capture, engine, logger=None,
                     dry_run: bool = True, visual_advisor=None,
-                    ticket_reader=None) -> GameNavigator:
+                    ticket_reader=None, journal=None) -> GameNavigator:
     """Wire a GameNavigator from a Config object (no game coordinates here)."""
     cfg = config.section("navigator") if hasattr(config, "section") else (config or {})
     cfg = dict(cfg)
@@ -950,4 +975,5 @@ def build_navigator(config, controller, capture, engine, logger=None,
                 _as_log_fn(logger)("navigator", {"profile_load_warning": str(exc)})
     return GameNavigator(controller, capture, engine, config=cfg, logger=logger,
                          shot_dir=shot_dir, forbidden=forbidden,
-                         visual_advisor=visual_advisor, ticket_reader=ticket_reader)
+                         visual_advisor=visual_advisor, ticket_reader=ticket_reader,
+                         journal=journal)

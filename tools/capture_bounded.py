@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.adb_controller import AdbController
 from core.config import load_config
+from main import _live_journal
 from core.layout_profile import LayoutProfile
 from core.order_detector import OrderDetector
 from core.screen_capture import AdbCapture
@@ -60,7 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     config, controller, capture, engine, detector = build()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    guard = TicketGuard(adb=controller, logger=lambda m: print("  ", m, flush=True))
+    guard = TicketGuard(adb=controller, logger=lambda m: print("  ", m, flush=True),
+                        journal=_live_journal(config, args.dry_run))
 
     before = guard.read_ticket()
     print(f"ticket before: {before.as_dict()}  (button {guard.button_box.as_dict()})")
@@ -78,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         state["n"] += 1
         n = state["n"]
         frame = capture.capture()
-        (out / f"{n:03d}.png").write_bytes(frame.png)
+        (out / f"{n:03d}.png").write_bytes(frame.as_png())
         obs = detector.detect(frame)
         observations.append({"frame": n, **obs.as_dict()})
         (out / f"{n:03d}.json").write_text(json.dumps(obs.as_dict(), indent=2))

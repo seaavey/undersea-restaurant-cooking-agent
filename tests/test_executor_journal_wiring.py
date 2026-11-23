@@ -90,16 +90,12 @@ def test_the_intent_is_written_before_the_gesture_is_sent(tmp_path):
     )
 
 
-def test_the_full_lifecycle_is_recorded_in_order(tmp_path):
-    events, journal, _controller = _execute_with_journal(tmp_path)
-
-    stages = [e for e in events if e in {"intent", "dispatched", "verified"}]
-    assert stages == ["intent", "dispatched", "verified"], (
-        f"expected the three lifecycle stages in order, got {stages}"
-    )
-    assert journal.unresolved() == [], (
-        "a completed action must not be left unresolved"
-    )
+def test_the_executor_records_visual_evidence_without_a_serve_verdict(tmp_path):
+    _, journal, _ = _execute_with_journal(tmp_path)
+    records = journal.records()
+    assert [r["stage"] for r in records] == ["intent", "dispatched", "visual"]
+    assert len({r["action_id"] for r in records}) == 1
+    assert journal.unresolved()[0]["verified"] is None
 
 
 def test_an_executor_without_a_journal_still_works(tmp_path):
@@ -149,7 +145,8 @@ def test_a_crash_after_the_tap_is_journaled_as_dispatch_uncertain(tmp_path):
     pre_frame = SimpleNamespace(png=b"", bgr=rng.integers(0, 255, (200, 200, 3),
                                                          dtype=np.uint8),
                                 width=200, height=200)
-    executor.execute(action, obs_view={}, frame=pre_frame)
+    result = executor.execute(action, obs_view={}, frame=pre_frame)
+    assert result.dispatched and not result.ok
 
     assert len(controller.taps) == 1, "the gesture must have been dispatched first"
     [entry] = journal.unresolved()

@@ -1,22 +1,4 @@
-"""Crash/restart boundaries for the action journal (Phase 3 of the v2 round).
-
-Seven process-death points are enumerated, because they do NOT have the same
-meaning and must not be collapsed into one boolean:
-
-    1. before intent              -> nothing was sent; safe to retry
-    2. after intent persisted     -> nothing was sent *yet*; safe to retry
-    3. before gesture dispatch    -> identical to (2) from the game's view
-    4. during gesture dispatch    -> UNKNOWN: the input may or may not have landed
-    5. immediately after dispatch -> sent, but no effect observed yet
-    6. before gameplay verification -> sent, no verdict
-    7. after verification         -> terminal: success or failure, never retried
-
-A successful ADB command proves the shell call returned. It never proves the
-game accepted the action, so ``dispatch_ok=True`` is deliberately weaker than
-``verified=True`` and the two are asserted separately below.
-
-These are synthetic process-interruption simulations: no device, no gestures.
-"""
+"""Offline tests for durable action lifecycle and restart boundaries."""
 
 from __future__ import annotations
 
@@ -46,33 +28,20 @@ def test_boundary_1_before_intent_leaves_no_trace_and_no_block(journal):
 
 
 # -------------------------------------------------- 2. after intent is persisted
-def test_boundary_2_after_intent_reads_as_not_dispatched(journal):
+def test_boundary_2_after_intent_reads_as_dispatch_unknown(journal):
     journal.note_intent("a1", "TAP_MULAI", point=[1395, 647])
-
     [entry] = journal.unresolved()
-    assert entry["outcome"] == "not_dispatched", (
-        "an intent with no dispatch record means the gesture was never sent, so "
-        "the action is retryable rather than unknown"
-    )
-    assert entry["dispatch_unknown"] is False
+    assert entry["outcome"] == "dispatch_unknown"
+    assert entry["dispatch_unknown"] is True
 
 
 def test_boundary_2_an_undispatched_irreversible_action_is_still_flagged(journal):
-    """Even 'not dispatched' must be looked at: the *goal* may be obsolete."""
+    """An intent without a verdict must block future irreversible input."""
     journal.note_intent("a1", "TAP_MULAI")
     assert [e["action_id"] for e in journal.unresolved_irreversible()] == ["a1"]
 
 
 # ------------------------------------------------------ 3. before gesture dispatch
-def test_boundary_3_intent_without_dispatch_is_distinct_from_unknown(journal):
-    """Boundary 2 and 3 are the same game-visible state, and both are retryable."""
-    journal.note_intent("a1", "SERVE_CUSTOMER")
-    journal.note_intent("a2", "SERVE_CUSTOMER")
-
-    outcomes = {e["action_id"]: e["outcome"] for e in journal.unresolved()}
-    assert outcomes == {"a1": "not_dispatched", "a2": "not_dispatched"}
-
-
 # --------------------------------------------------- 4. during gesture dispatch
 def test_boundary_4_a_raise_during_dispatch_is_unknown_never_retried(journal):
     journal.note_intent("a1", "TAP_MULAI")
@@ -131,7 +100,8 @@ def test_boundary_7_a_verdict_is_terminal_and_leaves_the_unresolved_set(
         journal, verified, expected):
     journal.note_intent("a1", "SERVE_CUSTOMER")
     journal.note_dispatched("a1", "SERVE_CUSTOMER", ok=True)
-    journal.note_verified("a1", "SERVE_CUSTOMER", verified=verified, reason="checked")
+    journal.note_semantic("a1", "SERVE_CUSTOMER",
+                          "confirmed_success" if verified else "confirmed_failure", "checked")
 
     assert journal.unresolved() == [], (
         "a verified action must leave the unresolved set; it is terminal even "
@@ -232,7 +202,7 @@ def test_the_intent_is_flushed_to_disk_before_the_call_returns(tmp_path):
 
 
 def test_summary_counts_each_outcome_class_separately(journal):
-    journal.note_intent("a1", "SERVE_CUSTOMER")                    # not_dispatched
+    journal.note_intent("a1", "SERVE_CUSTOMER")                    # dispatch_unknown
     journal.note_intent("a2", "SERVE_CUSTOMER")
     journal.note_dispatched("a2", "SERVE_CUSTOMER", ok=True)       # dispatch_unknown
     journal.note_intent("a3", "TAP_MULAI")
@@ -241,5 +211,5 @@ def test_summary_counts_each_outcome_class_separately(journal):
     journal.note_dispatched("a4", "SERVE_CUSTOMER", ok=True, changed=True)  # effect_observed
 
     counts = journal.summary()["unresolved_by_outcome"]
-    assert counts == {"not_dispatched": 1, "dispatch_unknown": 2, "effect_observed": 1}
+    assert counts == {"dispatch_unknown": 3, "effect_observed": 1}
     assert journal.summary()["irreversible_needing_reconciliation"] == ["a3"]

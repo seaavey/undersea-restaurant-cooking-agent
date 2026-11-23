@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.adb_controller import AdbController
 from core.config import load_config
+from main import _live_journal
 from core.countdown import ProgressDrain, _digit_library, digit_countdown
 from core.layout_profile import LayoutProfile
 from core.order_detector import OrderDetector
@@ -58,7 +59,8 @@ def main(argv: list[str] | None = None) -> int:
     engine = VisionEngine(library, defaults=config.section("vision"))
     profile = LayoutProfile.load("assets/profiles/itel_p661n_1612x720.yaml")
     detector = OrderDetector(engine, profile, config.section("vision"))
-    guard = TicketGuard(adb=controller, logger=lambda m: print("  ", m, flush=True))
+    guard = TicketGuard(adb=controller, logger=lambda m: print("  ", m, flush=True),
+                        journal=_live_journal(config, args.dry_run))
 
     def cfg_runtime() -> dict:
         return dict(config.section("runtime") or {})
@@ -92,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         state["n"] += 1
         n = state["n"]
         frame = capture.capture()
-        (out / f"{n:03d}.png").write_bytes(frame.png)
+        (out / f"{n:03d}.png").write_bytes(frame.as_png())
         obs = detector.detect(frame)
         entry = {"frame": n, "t": round(time.monotonic(), 3),
                  "orders": [c.item for c in obs.customers],

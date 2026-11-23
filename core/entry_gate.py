@@ -35,7 +35,7 @@ class GateResult:
 
 class EntryGate:
     def __init__(self, engine, controller, capture, config: dict[str, Any] | None = None,
-                 logger=None, ticket_reader=None):
+                 logger=None, ticket_reader=None, journal=None):
         cfg = config or {}
         self.engine = engine
         self.controller = controller
@@ -50,6 +50,14 @@ class EntryGate:
         self.max_attempts = int(cfg.get("entry_max_attempts", 2))
         self.forbidden_check = cfg.get("forbidden_check")
         self.ticket_reader = ticket_reader
+        self.journal = journal
+        self.pending_action = None
+
+    def confirm_gameplay(self) -> None:
+        if self.pending_action is not None:
+            self.journal.note_verified(self.pending_action, "TAP_MULAI", True,
+                                       reason="positive gameplay observation")
+            self.pending_action = None
 
     def find_entry(self, img) -> tuple[Detection, Box, tuple[int, int]] | None:
         best: tuple[Detection, Box, tuple[int, int]] | None = None
@@ -146,9 +154,31 @@ class EntryGate:
                              f"{ticket.round_cost}; entry tap refused")
             return result
 
+        if self.journal is not None:
+            display = (getattr(frame, "meta", None) or {}).get("display_size")
+            if display is not None:
+                from .geometry import CoordinateError, FrameMapper
+
+                try:
+                    display_width, display_height = map(int, display)
+                    mapper = FrameMapper(width, height, display_width, display_height)
+                    point = mapper.map_point(point)
+                except (TypeError, ValueError, CoordinateError):
+                    result.detail = "coordinate transform unproven; entry tap refused"
+                    return result
+                if self.forbidden_check and self.forbidden_check(
+                        point.x, point.y, display_width, display_height):
+                    result.detail = "entry button inside forbidden display region; tap refused"
+                    return result
+                result.point = point
+
         for attempt in range(1, self.max_attempts + 1):
             result.attempts = attempt
-            self.controller.tap(point.x, point.y)
+            if self.journal is None:
+                self.controller.tap(point.x, point.y)
+            else:
+                self.pending_action = self.journal.tap_irreversible(
+                    "TAP_MULAI", self.controller.tap, point.x, point.y)
             result.tapped = True
             time.sleep(self.post_tap_wait)
             after = self.capture.capture()
@@ -166,7 +196,7 @@ class EntryGate:
                 result.status = "entry_confirmed"
                 result.detail = "screen changed and entry button disappeared"
                 return result
-            if still_there is None:
+            if self.pending_action or still_there is None:
                 break
             if still_there[0].box is None:
                 result.detail = "entry detection lost bounding box; stopped retrying"

@@ -271,7 +271,10 @@ class CookingAgent:
                 gate = self.entry_gate.enter(dry_run=self.dry_run)
                 self.log("entry_gate", gate.as_dict())
                 if gate.status == "entry_confirmed":
-                    self.entry_status = "entry_confirmed"
+                    self.entry_status = (
+                        "awaiting_gameplay" if getattr(self.entry_gate, "pending_action", None)
+                        else "entry_confirmed"
+                    )
                     self.observation = self.detector.detect(self.frame)
                     return StepResult(self.state, self.observation, None, None,
                                       self.clock.now() - t0, "entry confirmed")
@@ -289,6 +292,12 @@ class CookingAgent:
                     self._set(State.RECOVER, f"entry gate {gate.status}")
                     return StepResult(self.state, self.observation, None, None,
                                       self.clock.now() - t0, f"entry gate {gate.status}")
+            elif self.entry_status == "awaiting_gameplay":
+                if not self._has_positive_gameplay_evidence(self.observation):
+                    self._set(State.OBSERVE, "waiting for positive gameplay evidence")
+                    return StepResult(self.state, self.observation, None, None, self.clock.now() - t0)
+                self.entry_gate.confirm_gameplay()
+                self.entry_status = "entry_confirmed"
             elif self.entry_status == "already_inside" and not self._has_positive_gameplay_evidence(self.observation):
                 self.entry_status = "pending"
                 self._set(State.OBSERVE, "gameplay evidence lost; entry unconfirmed")
@@ -329,9 +338,7 @@ class CookingAgent:
             self._set(State.ACT, action.type)
             t_action = time.perf_counter_ns()
             execution = self.executor.execute(action, self.observation.as_dict(), frame=self.frame)
-            if action.type not in {"WAIT", "REOBSERVE"}:
-                # WAIT/REOBSERVE send no gesture, so timing them as a dispatch
-                # would inflate the actionable latency with idle ticks.
+            if getattr(execution, "dispatched", False):
                 self._record("dispatch", t_action)
             self.actions_taken += 1
             self.metrics["actions"] += 1
@@ -346,7 +353,12 @@ class CookingAgent:
                 and not ok
                 and "target region unchanged" in str(getattr(execution, "error", ""))
             )
-            if action.type == "SERVE_CUSTOMER" and (ok or serve_unchanged):
+            serve_observable = (
+                getattr(execution, "dispatched", False)
+                and getattr(execution, "after_frame", None) is not None
+            )
+            note = getattr(execution, "error", "")
+            if action.type == "SERVE_CUSTOMER" and (serve_observable or ok or serve_unchanged):
                 ok, note = self._confirm_serve(action, execution=execution)
                 if ok:
                     if hasattr(execution, "ok"):
@@ -359,6 +371,14 @@ class CookingAgent:
                     if hasattr(execution, "error"):
                         execution.error = note
             if action.type == "SERVE_CUSTOMER":
+                outcome = self._serve_outcome or "unknown"
+                action_id = getattr(execution, "action_id", None)
+                journal = getattr(self.executor, "journal", None)
+                if action_id and getattr(execution, "dispatched", False):
+                    execution.semantic_outcome = outcome
+                    if journal is not None:
+                        journal.note_semantic(action_id, action.type, outcome,
+                                              note)
                 self.metrics["serve_planned"] += 1
                 self.metrics["serve_dispatched"] += int(bool(getattr(execution, "dispatched", False)))
                 if self._serve_outcome == "probable_success":
@@ -461,60 +481,40 @@ class CookingAgent:
             return False, "no observation before serve"
 
         exec_after = getattr(execution, "after_frame", None) if execution is not None else None
-        checked_after_frame = False
-        if exec_after is not None:
-            checked_after_frame = True
-            try:
-                after = self.detector.detect(exec_after)
-            except Exception as exc:  # noqa: BLE001 - unverified is the safe verdict
-                return False, f"serve verification failed: {exc}"
-            deltas = diff_cards(before.customers, after.customers)
+        sources = ("after_frame", "recapture") if exec_after is not None else ("recapture",)
+        for index, source in enumerate(sources):
+            retry = index > 0
+            self.metrics["serve_verification_retries"] += int(retry)
             self.metrics["serve_verification_checks"] += 1
+            event = {"customer": action.customer, "item": action.item, "source": source,
+                     "action_id": getattr(execution, "action_id", None), "retry": retry}
+            try:
+                after_frame = exec_after if source == "after_frame" else self.capture.capture()
+                after = self.detector.detect(after_frame)
+            except Exception as exc:  # noqa: BLE001 - unverified is the safe verdict
+                reason = f"serve verification failed: {exc}"
+                self._serve_outcome = ServeOutcome.UNKNOWN.value
+                self.log("serve_verify", {**event, "ok": False, "reason": reason,
+                                          "outcome": self._serve_outcome, "evidence": "observation_error"})
+                return False, reason
+            deltas = diff_cards(before.customers, after.customers)
             verification = classify_serve(action.customer or "", action.item, deltas)
             ok, reason = verification.outcome is ServeOutcome.PROBABLE_SUCCESS, verification.reason
             self._serve_outcome = verification.outcome.value
-            self.log("serve_verify", {"customer": action.customer, "item": action.item,
-                                      "ok": ok, "reason": reason, "source": "after_frame",
-                                      "outcome": verification.outcome.value,
+            self.log("serve_verify", {**event, "ok": ok, "reason": reason,
+                                      "outcome": self._serve_outcome,
                                       "evidence": verification.evidence,
                                       "deltas": [(d.customer, d.consumed(), d.card_gone) for d in deltas]})
             if ok:
-                if verification.evidence == "item_count_decreased":
-                    self.observation = after
-                    self._prefetched_frame = exec_after
-                    self._prefetched_observation = after
-                    self._last_serve_card_gone = False
-                    self._serve_outcome = "probable_success"
-                return ok, reason
+                self.observation = after
+                self._prefetched_frame = after_frame
+                self._prefetched_observation = after
+                return True, reason
             if verification.evidence == "card_disappeared":
                 return False, reason
-            time.sleep(0.20)
-        if checked_after_frame:
-            self.metrics["serve_verification_checks"] += 1
-        try:
-            after_frame = self.capture.capture()
-            after = self.detector.detect(after_frame)
-        except Exception as exc:  # noqa: BLE001 - unverified is the safe verdict
-            return False, f"serve verification failed: {exc}"
-        deltas = diff_cards(before.customers, after.customers)
-        self.metrics["serve_verification_checks"] += 1
-        self.metrics["serve_verification_retries"] += int(checked_after_frame)
-        verification = classify_serve(action.customer or "", action.item, deltas)
-        ok, reason = verification.outcome is ServeOutcome.PROBABLE_SUCCESS, verification.reason
-        self._serve_outcome = verification.outcome.value
-        self.log("serve_verify", {"customer": action.customer, "item": action.item,
-                                  "ok": ok, "reason": reason, "source": "recapture",
-                                  "outcome": verification.outcome.value,
-                                  "evidence": verification.evidence,
-                                  "deltas": [(d.customer, d.consumed(), d.card_gone) for d in deltas]})
-        if ok:
-            self.observation = after
-            self._prefetched_frame = after_frame
-            self._prefetched_observation = after
-            self._last_serve_card_gone = any(
-                d.customer == (action.customer or "") and d.card_gone for d in deltas
-            )
-        return ok, reason
+            if index + 1 < len(sources):
+                time.sleep(0.20)
+        return False, reason
 
     def _track_customer_exits(self) -> None:
         """Count customers whose card vanished without this agent serving them.

@@ -211,6 +211,9 @@ class SessionOrchestrator:
         # any Tagihan summary) and capture the ending ticket balance.
         post_nav = self._run_nav(allow_ticket_spend=False)
         result.nav_last = post_nav.as_dict()
+        if post_nav.status in {"failed", "unknown_screen", "stopped"}:
+            result.status, result.detail = post_nav.status, post_nav.detail
+            return result
         if post_nav.final_state == UNDERSEA_RESTAURANT:
             after_reading = self._read_tickets_safe()
             if after_reading is not None and after_reading.known and after_reading.count is not None:

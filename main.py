@@ -35,6 +35,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.action_executor import ActionExecutor, SafetyGuard
 from core.action_journal import ActionJournal
+from uuid import uuid4
 from core.adb_controller import AdbController, AdbError
 from core.config import load_config, load_env_file
 from core.cooking_scheduler import Planner, Scheduler
@@ -285,12 +286,13 @@ class Runner:
                          len(usable), [r.name for r in usable])
         scheduler = Scheduler(Planner(recipes, cfg.section("scheduling"), require_validated=True))
 
+        journal = _live_journal(cfg, bool(cfg.get("runtime.dry_run", True)))
         capture = self._build_capture(controller, profile, info.serial)
         guard = SafetyGuard(profile, cfg.section("safety"),
                             dry_run=bool(cfg.get("runtime.dry_run", True)))
         executor = ActionExecutor(controller, capture, profile, guard=guard,
                                   config=cfg.section("runtime"),
-                                  anchors=self._anchors(profile))
+                                  anchors=self._anchors(profile), journal=journal)
         executor.tap_log_writer = lambda rec: self.jsonl.write("tap", rec)
 
         jev_cfg = JevConfig.from_config(cfg.section("jev"))
@@ -329,7 +331,8 @@ class Runner:
                                            profile.forbidden and profile.is_forbidden(x, y, w, h)),
                                    },
                                    logger=lambda k, e: self.logger.info("ENTRY %s", e),
-                                   ticket_reader=TicketGuard(adb=controller).read_entry_affordable)
+                                   ticket_reader=TicketGuard(adb=controller).read_entry_affordable,
+                                   journal=journal)
             self.logger.info("entry gate armed with templates: %s",
                              cfg.get("runtime.entry_templates"))
 
@@ -473,7 +476,11 @@ class Runner:
             err_dir = self.config.resolve_path(self.config.get("logging.dir")) / "errors"
             err_dir.mkdir(parents=True, exist_ok=True)
             if agent.metrics["failed_actions"] > 0 and self.last_frame is not None:
-                (err_dir / f"fail-{time.strftime('%H%M%S')}.png").write_bytes(self.last_frame.png)
+                path = err_dir / f"fail-{uuid4().hex}.png"
+                try:
+                    path.write_bytes(self.last_frame.as_png())
+                except (OSError, ValueError) as exc:
+                    self.logger.warning("error screenshot unavailable: %s", exc)
         self.logger.info("session end: %s", json.dumps(summary["metrics"]))
         self.logger.info("states: %s", summary["transitions"][-5:])
         return 0 if agent.state != State.ERROR else 1
@@ -545,6 +552,17 @@ def cmd_doctor(config, logger) -> int:
     return 0 if ok else 1
 
 
+def _live_journal(config, dry_run: bool) -> ActionJournal | None:
+    if dry_run:
+        return None
+    log_dir = config.resolve_path(config.get("logging.dir"))
+    journal = ActionJournal(log_dir / f"action_journal-{uuid4().hex}.jsonl")
+    blocker = journal.recovery_blocker()
+    if blocker:
+        raise SystemExit(f"Live input blocked pending journal reconciliation: {blocker}")
+    return journal
+
+
 def cmd_run(config, args, logger) -> int:
     dry_run = bool(config.get("runtime.dry_run", True)) and not args.live
     if not dry_run and not args.yes:
@@ -553,10 +571,7 @@ def cmd_run(config, args, logger) -> int:
         if input("type 'yes' to continue: ").strip().lower() != "yes":
             print("aborted")
             return 1
-    if dry_run and args.live:
-        config = config.with_overrides({"runtime": {"dry_run": False}})
-    elif dry_run:
-        config = config.with_overrides({"runtime": {"dry_run": True}})
+    config = config.with_overrides({"runtime": {"dry_run": dry_run}})
     jsonl = JsonlLog(config.resolve_path(config.get("logging.dir")) / "events.jsonl", new_run=True)
     runner = Runner(config, args, logger, jsonl)
     try:
@@ -569,6 +584,7 @@ def cmd_run(config, args, logger) -> int:
         print("interrupted — emergency stop")
         code = 130
     finally:
+        runner._stop_capture()
         jsonl.close()
     return code
 
@@ -608,6 +624,7 @@ def cmd_navigate(config, args, logger) -> int:
             print("aborted")
             return 1
 
+    journal = _live_journal(config, dry_run)
     controller = AdbController(serial=config.get("device.serial"),
                                adb_path=config.get("device.adb_path", "adb"),
                                dry_run=dry_run)
@@ -633,7 +650,7 @@ def cmd_navigate(config, args, logger) -> int:
     ticket_guard = TicketGuard(adb=controller)
     nav = build_navigator(config, controller, capture, engine, logger=logger,
                           dry_run=dry_run, visual_advisor=visual_advisor,
-                          ticket_reader=ticket_guard.read_entry_affordable)
+                          ticket_reader=ticket_guard.read_entry_affordable, journal=journal)
     nav.allow_ticket_spend = bool(args.tap_mulai)
     if args.max_steps:
         nav.max_steps = args.max_steps
@@ -652,6 +669,9 @@ def cmd_navigate(config, args, logger) -> int:
         nav.emergency_stop()
         print("interrupted — emergency stop")
         return 130
+    finally:
+        if hasattr(capture, "stop"):
+            capture.stop()
 
     report = result.as_dict()
     report["device"] = {"serial": info.serial, "model": info.model}
@@ -689,7 +709,6 @@ def cmd_jev_check(config, args, logger) -> int:
 def cmd_play(config, args, logger) -> int:
     """Orchestrate navigation -> ticket check -> round -> Tagihan confirm -> repeat."""
     from core.game_navigator import build_navigator
-    from core.screen_capture import decode_png
     from core.session_orchestrator import SessionOrchestrator
 
     dry_run = bool(getattr(args, "dry_run", False)) or (
@@ -705,6 +724,7 @@ def cmd_play(config, args, logger) -> int:
     else:
         config = config.with_overrides({"runtime": {"dry_run": True}})
 
+    journal = _live_journal(config, dry_run)
     controller = AdbController(serial=config.get("device.serial"),
                                adb_path=config.get("device.adb_path", "adb"),
                                dry_run=dry_run)
@@ -742,10 +762,6 @@ def cmd_play(config, args, logger) -> int:
     usable = recipes.usable()
     capture = _configured_capture(config, controller, profile, info.serial, logger)
     guard = SafetyGuard(profile, config.section("safety"), dry_run=dry_run)
-    # Durable pre-dispatch journal: a crash after an irreversible gesture must
-    # leave evidence that the input may have been sent, instead of the round
-    # being unaccountable from the run's own artifacts.
-    journal = ActionJournal(log_dir / f"action_journal-{run_id}.jsonl")
     executor = ActionExecutor(controller, capture, profile, guard=guard,
                               config=config.section("runtime"),
                               anchors=Runner._anchors(profile),
@@ -770,7 +786,7 @@ def cmd_play(config, args, logger) -> int:
     ticket_guard = TicketGuard(adb=controller)
     nav = build_navigator(config, controller, capture, engine, logger=logger,
                           dry_run=dry_run, visual_advisor=jev_client,
-                          ticket_reader=ticket_guard.read_entry_affordable)
+                          ticket_reader=ticket_guard.read_entry_affordable, journal=journal)
 
     orch_box: list[SessionOrchestrator] = []
 
@@ -928,7 +944,11 @@ def cmd_play(config, args, logger) -> int:
         print("interrupted — emergency stop")
         return 130
     finally:
-        round_jsonl.close()
+        try:
+            if hasattr(capture, "stop"):
+                capture.stop()
+        finally:
+            round_jsonl.close()
 
     report = res.as_dict()
     report["device"] = {"serial": info.serial, "model": info.model}

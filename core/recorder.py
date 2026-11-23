@@ -51,18 +51,22 @@ class Recorder:
     def add_frame(self, record: FrameRecord, labels: dict[str, Any] | None = None) -> str | None:
         if self.closed or self.count >= self.max_frames:
             return None
+        try:
+            png = record.as_png()
+        except ValueError:
+            return None
         self.count += 1
         name = f"{self.count:06d}.png"
-        (self.frames_dir / name).write_bytes(record.png)
+        (self.frames_dir / name).write_bytes(png)
         entry = {
             "index": self.count,
             "file": f"frames/{name}",
             "timestamp": record.timestamp,
             "wall_time": time.time(),
-            "width": record.width or (image_size(record.png)[0]),
-            "height": record.height or (image_size(record.png)[1]),
+            "width": record.width or (image_size(png)[0]),
+            "height": record.height or (image_size(png)[1]),
             "source": record.source,
-            "sha": hash_bytes(record.png),
+            "sha": hash_bytes(png),
         }
         if labels:
             entry["labels"] = labels

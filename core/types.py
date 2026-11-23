@@ -157,16 +157,30 @@ class FrameRecord:
         frame twice does not pay 124 ms twice. Existing `png` bytes are returned
         untouched — an ADB frame is already encoded and must not be re-encoded.
         """
-        if self.png:
-            return self.png
         if self._png_cache is not None:
             return self._png_cache
-        if self.bgr is None:
-            raise ValueError("frame has no pixels: neither png nor bgr is set")
         import cv2
+        from .screen_capture import decode_png, image_size
 
-        ok, encoded = cv2.imencode(".png", self.bgr,
-                                   [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+        if self.png:
+            try:
+                image_size(self.png)
+                decode_png(self.png)
+            except (ValueError, cv2.error):
+                if self.bgr is None:
+                    raise ValueError("frame contains an invalid PNG") from None
+            else:
+                self._png_cache = self.png
+                return self.png
+        shape = getattr(self.bgr, "shape", ())
+        if (len(shape) != 3 or shape[2] != 3 or not shape[0] or not shape[1]
+                or getattr(self.bgr, "dtype", None) != "uint8"):
+            raise ValueError("frame has no valid BGR pixels")
+        try:
+            ok, encoded = cv2.imencode(".png", self.bgr,
+                                       [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+        except cv2.error as exc:
+            raise ValueError("failed to encode frame to PNG") from exc
         if not ok:
             raise ValueError("failed to encode frame to PNG")
         data = encoded.tobytes()

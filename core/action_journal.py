@@ -16,31 +16,21 @@ happened" (which would repeat it) and never as success (which would hide it).
 
 Lifecycle recorded per action
 -----------------------------
-``intent``            prepared + safety-validated, about to be dispatched
-``dispatched``        gesture call returned (does NOT mean the game reacted)
-``dispatch_uncertain`` gesture call raised — the input may or may not have landed
-``verified``          a fresh observation confirmed or refuted the effect
-
-A successful ADB command is **not** evidence the game accepted the action: a
-dispatch record only says the shell invocation returned. Only a ``verified``
-record taken from a fresh observation may claim the game reacted.
-
-Five outcome classes, in increasing strength (see `outcome_of`)
---------------------------------------------------------------
-``not_dispatched``   intent with no dispatch attempt — safe to retry
-``dispatch_unknown`` dispatch attempted, no verdict — never auto-repeat
-``effect_observed``  the screen changed, but no verify verdict was recorded
-``verified_success`` a fresh observation confirmed the intended effect
-``verified_failure`` a fresh observation refuted it
+An intent is flushed before dispatch. A crash can leave only the intent even
+when input reached the device. Dispatched means the gesture call returned.
+Visual change is intermediate evidence. Semantic events carry a serve verdict
+without promoting probable or unknown results into confirmed delivery.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 
 #: Actions whose dispatch cannot be undone by re-observing. Repeating one of
@@ -67,7 +57,9 @@ class ActionJournal:
         # O_APPEND + fsync so the intent survives a SIGKILL right after dispatch.
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         try:
-            os.write(fd, line.encode("utf-8"))
+            payload = line.encode("utf-8")
+            if os.write(fd, payload) != len(payload):
+                raise OSError("short action journal write")
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -107,18 +99,76 @@ class ActionJournal:
                       "action_type": action_type, "stage": "verified",
                       "verified": verified, "reason": reason, **extra})
 
+    def note_visual(self, action_id: str, action_type: str, changed: bool,
+                    reason: str) -> None:
+        self._append({"ts": time.time(), "action_id": action_id,
+                      "action_type": action_type, "stage": "visual",
+                      "changed": changed, "reason": reason})
+
+    def note_semantic(self, action_id: str, action_type: str, outcome: str,
+                      reason: str) -> None:
+        self._append({"ts": time.time(), "action_id": action_id,
+                      "action_type": action_type, "stage": "semantic",
+                      "outcome": outcome, "reason": reason})
+
+    def recovery_blocker(self) -> str | None:
+        """Fail closed on ambiguous ticket gestures or damaged history."""
+        paths = set(self.path.parent.glob("action_journal-*.jsonl"))
+        paths.add(self.path)
+        for path in sorted(paths):
+            journal = ActionJournal(path)
+            pending = journal.unresolved_irreversible()
+            if journal.corrupt_lines:
+                return f"{path.name}: {journal.corrupt_lines} malformed journal record(s)"
+            if pending:
+                return f"{path.name}: unresolved {pending[0]['action_type']} ({pending[0]['action_id']})"
+        return None
+
+    def tap_irreversible(self, action_type: str, tap, x: int, y: int) -> str:
+        action_id = self.begin_irreversible(action_type, point=(x, y))
+        try:
+            tap(x, y)
+        except Exception as exc:
+            self.note_dispatch_uncertain(action_id, action_type, error=str(exc))
+            raise
+        self.note_dispatched(action_id, action_type, ok=True)
+        return action_id
+
+    def begin_irreversible(self, action_type: str, **extra: Any) -> str:
+        """Serialize the history check and durable intent across CLI processes."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with (self.path.parent / "action_journal.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            blocker = self.recovery_blocker()
+            if blocker:
+                raise RuntimeError(f"recovery required before input: {blocker}")
+            action_id = uuid4().hex
+            self.note_intent(action_id, action_type, **extra)
+            # Persist the filename as well as its contents before any input.
+            directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return action_id
+
     # --------------------------------------------------------------- reading
     def records(self) -> list[dict[str, Any]]:
+        self.corrupt_lines = 0
         if not self.path.exists():
             return []
         out: list[dict[str, Any]] = []
-        for raw in self.path.read_text(encoding="utf-8").splitlines():
-            raw = raw.strip()
-            if not raw:
+        for raw in self.path.read_bytes().splitlines(keepends=True):
+            if not raw.strip():
                 continue
             try:
-                out.append(json.loads(raw))
-            except json.JSONDecodeError:
+                rec = json.loads(raw)
+                if (not raw.endswith(b"\n") or not isinstance(rec, dict)
+                        or any(not isinstance(rec.get(key), str) or not rec[key]
+                               for key in ("action_id", "action_type", "stage"))):
+                    raise ValueError("invalid action journal record")
+                out.append(rec)
+            except (ValueError, UnicodeError):
                 # A crash can tear the final line. Count it; never guess its content.
                 self.corrupt_lines += 1
         return out
@@ -146,6 +196,9 @@ class ActionJournal:
                 "effect_observed": False,
             })
             stage = rec.get("stage")
+            if entry["action_type"] != rec["action_type"]:
+                self.corrupt_lines += 1
+                continue
             if stage == "intent":
                 entry["had_intent"] = True
             elif stage == "dispatched":
@@ -155,11 +208,31 @@ class ActionJournal:
                     entry["effect_observed"] = True
             elif stage == "dispatch_uncertain":
                 entry["dispatch_uncertain"] = True
-            elif stage == "verified":
-                entry["verified"] = rec.get("verified")
+            elif stage in {"visual", "verified"}:
+                entry["effect_observed"] |= rec.get("changed") is True
+                if stage == "verified" and (entry["action_type"] != "SERVE_CUSTOMER"
+                                            or rec.get("reconciled") is True):
+                    verdict = rec.get("verified")
+                    if (not isinstance(verdict, bool) or not entry["had_intent"]
+                            or (not entry["had_dispatch"] and not entry["dispatch_uncertain"]
+                                and rec.get("reconciled") is not True)
+                            or (entry["verified"] is not None and entry["verified"] != verdict)):
+                        self.corrupt_lines += 1
+                        continue
+                    entry["verified"] = verdict
+                    entry["reason"] = rec.get("reason", "")
+            elif stage == "semantic":
+                outcome = rec.get("outcome")
+                if (not entry["had_intent"] or not entry["had_dispatch"]
+                        or outcome not in ("confirmed_success", "confirmed_failure",
+                                           "probable_success", "unknown", "expired")
+                        or entry.get("semantic_outcome", outcome) != outcome):
+                    self.corrupt_lines += 1
+                    continue
+                entry["semantic_outcome"] = outcome
                 entry["reason"] = rec.get("reason", "")
-                if rec.get("changed") is True:
-                    entry["effect_observed"] = True
+                if outcome in {"confirmed_success", "confirmed_failure"}:
+                    entry["verified"] = outcome == "confirmed_success"
 
         pending = []
         for entry in by_id.values():
@@ -173,9 +246,8 @@ class ActionJournal:
     def unresolved_irreversible(self) -> list[dict[str, Any]]:
         """Unresolved actions that must not be silently re-issued.
 
-        Includes ``dispatch_unknown`` (the input may have landed) and
-        ``not_dispatched`` (it provably did not, but the caller still has to
-        decide whether the surrounding goal is still valid).
+        Includes intent-only records because the process could have died
+        immediately after dispatch.
         """
         return [e for e in self.unresolved() if e.get("action_type") in IRREVERSIBLE]
 
@@ -206,17 +278,18 @@ class ActionJournal:
     def summary(self) -> dict[str, Any]:
         """Counts per outcome class, plus what still needs reconciliation."""
         counts: dict[str, int] = {}
-        for entry in self.unresolved():
+        pending = self.unresolved()
+        for entry in pending:
             key = entry.get("outcome", "unknown")
             counts[key] = counts.get(key, 0) + 1
-        needs = [e["action_id"] for e in self.unresolved_irreversible()]
+        needs = [e["action_id"] for e in pending if e["action_type"] in IRREVERSIBLE]
         return {"unresolved_by_outcome": counts,
                 "irreversible_needing_reconciliation": needs,
                 "corrupt_lines": self.corrupt_lines}
 
 
 def outcome_of(entry: dict[str, Any]) -> str:
-    """Classify one journal entry into the five outcome classes.
+    """Classify one journal entry by available evidence.
 
     Precedence is by strength of evidence: a verdict beats an observation, which
     beats a dispatch attempt, which beats an intent alone.
@@ -225,12 +298,12 @@ def outcome_of(entry: dict[str, Any]) -> str:
         return "verified_success"
     if entry.get("verified") is False:
         return "verified_failure"
+    if entry.get("semantic_outcome"):
+        return entry["semantic_outcome"]
     if entry.get("effect_observed"):
         return "effect_observed"
-    if entry.get("had_dispatch") or entry.get("dispatch_uncertain"):
+    if entry.get("had_dispatch") or entry.get("dispatch_uncertain") or entry.get("had_intent"):
         return "dispatch_unknown"
-    if entry.get("had_intent"):
-        return "not_dispatched"
     return "unknown"
 
 

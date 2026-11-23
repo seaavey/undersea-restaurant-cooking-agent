@@ -122,8 +122,9 @@ class BoundedSession:
 class TicketGuard:
     def __init__(self, adb=None, package: str = "com.mobile.legends",
                  button_box: Box = DEFAULT_BUTTON, logger: Callable[[str], None] | None = None,
-                 kill_enabled: bool = False):
+                 kill_enabled: bool = False, journal=None):
         self.adb = adb
+        self.journal = journal
         self.package = package
         self.button_box = button_box
         self.log = logger or (lambda msg: None)
@@ -155,7 +156,7 @@ class TicketGuard:
         else:
             subprocess.run(["adb", "shell", "input", "tap", str(int(x)), str(int(y))],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=20, check=False)
+                           timeout=20, check=True)
 
     # --------------------------------------------------------------- tickets
     @classmethod
@@ -645,7 +646,11 @@ class TicketGuard:
         t_tap = time.monotonic()
         deadline = t_tap + float(max_seconds)
         point = self.entry_point()
-        self._tap(point.x, point.y)
+        action_id = None
+        if self.journal is None:
+            self._tap(point.x, point.y)
+        else:
+            action_id = self.journal.tap_irreversible("TAP_MULAI", self._tap, point.x, point.y)
         events.append(f"tap mulai at {point.as_tuple()}")
         self.log(f"tap Mulai at {point.as_tuple()} | budget {max_seconds}s")
 
@@ -726,6 +731,10 @@ class TicketGuard:
                 after = self.read_ticket()
         except Exception as exc:  # noqa: BLE001
             events.append(f"ticket read after failed: {exc}")
+        if (action_id and await_lobby > 0 and after is not None and after.known
+                and after.count is not None and after.count < before.count):
+            self.journal.note_verified(action_id, "TAP_MULAI", True,
+                                       reason="ticket balance decreased after lobby returned")
         session = BoundedSession(
             started=started, killed=killed,
             session_seconds=time.monotonic() - t_tap, body_seconds=body_seconds,

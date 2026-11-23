@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import inspect
 import time
+from uuid import uuid4
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
@@ -66,6 +67,9 @@ class ExecutionResult:
     attempts: int = 1
     after_frame: Any | None = None
     dispatched: bool = False
+    action_id: str | None = None
+    semantic_outcome: str | None = None
+    visual_ok: bool | None = None
     #: Wall time of the gesture itself (tap/drag/swipe sent to the device).
     #: Kept separate from verification so a report can say where an action's
     #: ~1 s actually went instead of lumping both into one number.
@@ -85,6 +89,9 @@ class ExecutionResult:
             "error": self.error,
             "attempts": self.attempts,
             "dispatched": self.dispatched,
+            "action_id": self.action_id,
+            "semantic_outcome": self.semantic_outcome,
+            "visual_ok": self.visual_ok,
         }
 
 
@@ -159,7 +166,6 @@ class ActionExecutor:
         # Optional durable journal (core/action_journal.py). Absent by default so
         # the executor stays inert when nothing asks for crash recovery.
         self.journal = journal
-        self._journal_seq = 0
         self._last: tuple[Point, float, tuple] | None = None
         self._in_flight: set[str] = set()
         self.log: list[ExecutionResult] = []
@@ -268,11 +274,6 @@ class ActionExecutor:
             pass
         return {}
 
-    def _journal_id(self, action: Action, key: str) -> str:
-        """A unique id per dispatch so retries never overwrite an earlier record."""
-        self._journal_seq += 1
-        return f"{key}#{self._journal_seq}"
-
     @staticmethod
     def _identity(action: Action) -> tuple:
         """What the guard compares: a gesture is only a duplicate of itself.
@@ -359,8 +360,10 @@ class ActionExecutor:
             return res
 
         self._in_flight.add(key)
-        action_id = self._journal_id(action, key)
+        action_id = uuid4().hex
         dispatched = False
+        dispatch_attempted = False
+        dispatch_seconds = 0.0
         try:
             if frame is None:
                 frame = self.capture.capture()
@@ -373,6 +376,7 @@ class ActionExecutor:
                                          point=point.as_tuple(),
                                          gesture_kind=("drag" if source is not None else "tap"))
             gesture_started = time.monotonic()
+            dispatch_attempted = True
             if source is not None and recreate_pts and hasattr(self.controller, "drag_and_tap_sequence"):
                 min_spacing = max(0.05, (1.0 / max(1, self.guard.max_taps_per_second)) - 0.05)
                 delay_s = max(self.tap_sequence_delay, min_spacing)
@@ -414,6 +418,7 @@ class ActionExecutor:
             if self.tap_log_writer:
                 payload: dict[str, Any] = {
                     "action": action.as_dict(),
+                    "action_id": action_id,
                     "point": point.as_tuple(),
                     "source": source.as_tuple() if source else None,
                     "gesture": gesture,
@@ -436,25 +441,27 @@ class ActionExecutor:
             ok, changed, note = self._verify(action, obs_view, frame, after)
             verify_seconds = time.monotonic() - verify_started
             if self.journal is not None:
-                self.journal.note_verified(action_id, action.type, verified=ok,
-                                           reason=note, changed=changed)
-            res = ExecutionResult(action=action, ok=ok, changed=changed, point=point,
+                if action.type == "SERVE_CUSTOMER":
+                    self.journal.note_visual(action_id, action.type, changed, note)
+                else:
+                    self.journal.note_verified(action_id, action.type, verified=ok,
+                                               reason=note, changed=changed)
+            semantic_required = action.type == "SERVE_CUSTOMER"
+            res = ExecutionResult(action=action, ok=ok and not semantic_required,
+                                  visual_ok=ok, changed=changed, point=point,
                                   duration=time.monotonic() - start, error="" if ok else note,
-                                  after_frame=after, dispatched=True,
+                                  after_frame=after, dispatched=True, action_id=action_id,
                                   dispatch_seconds=dispatch_seconds,
                                   verify_seconds=verify_seconds)
             self.log.append(res)
             return res
         except Exception as exc:  # noqa: BLE001 - surface as failed action
-            if self.journal is not None and dispatched:
-                # The gesture was handed to the device and *then* something
-                # raised (post-tap verify, PNG encode, decode). The input may or
-                # may not have landed, so this must be recorded as uncertain --
-                # never as "not dispatched", which would invite a duplicate tap.
-                self.journal.note_dispatch_uncertain(action_id, action.type,
-                                                     error=str(exc))
+            if self.journal is not None and dispatch_attempted and not dispatched:
+                self.journal.note_dispatch_uncertain(action_id, action.type, error=str(exc))
             res = ExecutionResult(action=action, ok=False, changed=False, point=point,
-                                  duration=time.monotonic() - start, error=str(exc))
+                                  duration=time.monotonic() - start, error=str(exc),
+                                  dispatched=dispatched, action_id=action_id if dispatch_attempted else None,
+                                  dispatch_seconds=dispatch_seconds)
             self.log.append(res)
             return res
         finally:

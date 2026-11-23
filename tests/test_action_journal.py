@@ -29,18 +29,12 @@ def test_an_intent_is_durable_before_the_gesture_is_reported_as_sent(tmp_path):
     assert on_disk[0]["action_type"] == "TAP_MULAI"
 
 
-def test_a_crash_after_intent_before_dispatch_reads_as_not_dispatched(tmp_path):
-    """Boundary 2/3: the gesture provably never left the process."""
+def test_a_crash_after_intent_cannot_exclude_dispatch(tmp_path):
     journal = ActionJournal(tmp_path / "journal.jsonl")
     journal.note_intent("a1", "TAP_MULAI")
-
-    unresolved = journal.unresolved()
-    assert len(unresolved) == 1
-    assert unresolved[0]["outcome"] == "not_dispatched", (
-        "an intent with no dispatch record means nothing was sent, so the action "
-        "is retryable rather than 'unknown'"
-    )
-    assert unresolved[0]["verified"] is None
+    [entry] = journal.unresolved()
+    assert entry["outcome"] == "dispatch_unknown"
+    assert entry["verified"] is None
 
 
 def test_a_crash_after_dispatch_before_verify_is_dispatch_unknown(tmp_path):

@@ -6,6 +6,10 @@ which is the rule the spec forbids breaking. Offline only (fake capture).
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
 from core.action_executor import ExecutionResult
 from core.cooking_scheduler import Action, Planner, Scheduler
 from core.layout_profile import LayoutProfile
@@ -200,3 +204,63 @@ def test_unknown_round_length_returns_none_rather_than_guessing():
     agent.default_round_seconds = None
     agent._started_at = agent.clock.now()
     assert agent.round_remaining() is None
+
+
+@pytest.mark.parametrize(("quantities", "ok", "checks", "retries"), [
+    ([1], True, 1, 0),
+    ([2, 1], True, 2, 1),
+    ([2, 2], False, 2, 1),
+    ([2, None], False, 2, 1),
+])
+def test_serve_checks_and_retries_match_logged_attempts(monkeypatch, quantities, ok, checks, retries):
+    before = observation([slot("c1", "burger", 2)])
+    after = [observation([slot("c1", "burger", qty)]) for qty in quantities if qty is not None]
+    agent, _ = serve_agent([before, *after])
+    events = []
+    agent.log = lambda kind, event: events.append(event) if kind == "serve_verify" else None
+    monkeypatch.setattr("core.state_machine.time.sleep", lambda _: None)
+    if quantities[-1] is None:
+        def capture_error():
+            raise RuntimeError("capture interrupted")
+
+        agent.capture.capture = capture_error
+    execution = SimpleNamespace(after_frame=FakeFrame("after"), action_id="serve")
+    verdict, _ = agent._confirm_serve(Action("SERVE_CUSTOMER", customer="c1", item="burger"),
+                                     execution=execution)
+    assert verdict is ok
+    assert agent.metrics["serve_verification_checks"] == checks == len(events)
+    assert agent.metrics["serve_verification_retries"] == retries == sum(e["retry"] for e in events)
+    assert {e["action_id"] for e in events} == {"serve"}
+    assert events[-1]["outcome"] == ("probable_success" if ok else "unknown")
+
+
+@pytest.mark.parametrize(("quantity", "outcome"), [(1, "probable_success"), (2, "unknown"), (None, "unknown")])
+def test_journal_final_serve_matches_semantic_result(tmp_path, monkeypatch, quantity, outcome):
+    from core.action_journal import ActionJournal
+
+    before = observation([slot("c1", "burger", 2)])
+    after = observation([] if quantity is None else [slot("c1", "burger", quantity)])
+    agent, _ = serve_agent([before, after])
+    agent.detector.i = 0
+    action = Action("SERVE_CUSTOMER", customer="c1", item="burger")
+    agent._decide = lambda: action
+    journal = ActionJournal(tmp_path / "journal.jsonl")
+    agent.executor.journal = journal
+    monkeypatch.setattr("core.state_machine.time.sleep", lambda _: None)
+
+    def execute(*_args, **_kwargs):
+        journal.note_intent("test", action.type)
+        journal.note_dispatched("test", action.type, True)
+        journal.note_visual("test", action.type, True, "")
+        return ExecutionResult(action, False, True, 0.0, dispatched=True, action_id="test",
+                               visual_ok=True, after_frame=FakeFrame("after"))
+
+    agent.executor.execute = execute
+    agent.start()
+    result = agent.step()
+    assert result.execution.ok is (outcome == "probable_success")
+    assert journal.records()[-1]["outcome"] == outcome
+    [entry] = journal.unresolved()
+    assert entry["verified"] is None
+    assert agent.metrics["serve_confirmed"] == 0
+    assert agent.metrics["serve_dispatched"] == 1

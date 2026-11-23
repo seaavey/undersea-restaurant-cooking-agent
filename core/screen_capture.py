@@ -79,8 +79,13 @@ def decode_png(png: bytes):
     """Decode PNG bytes into a BGR ndarray. Raises if cv2 is unavailable."""
     import cv2
 
+    if not png:
+        raise ValueError("empty encoded frame")
     buf = np.frombuffer(png, dtype=np.uint8)
-    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    try:
+        img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    except cv2.error as exc:
+        raise ValueError("failed to decode PNG frame") from exc
     if img is None:
         raise ValueError("failed to decode PNG frame")
     return img
@@ -623,17 +628,17 @@ class ScrcpyStreamCapture:
         # ("Stream #0:0: Video: rawvideo ..., 1600x720"), which is authoritative
         # for the exact bytes it is about to write to stdout. Waiting for that
         # line is bounded by the same startup timeout as the first frame.
-        if not self._ffmpeg_geometry_ready.wait(timeout=self.startup_timeout):
-            if self._stop.is_set():
-                return
-            raise StreamInterrupted(
-                "ffmpeg did not report a frame geometry within "
-                f"{self.startup_timeout:.1f}s; refusing to assume the calibrated "
-                f"{self.width}x{self.height}")
-        decoded_width, decoded_height = self._decoded_geometry()
-        frame_size = decoded_width * decoded_height * 3
-        self.decoded_size = (decoded_width, decoded_height)
         try:
+            if not self._ffmpeg_geometry_ready.wait(timeout=self.startup_timeout):
+                if self._stop.is_set():
+                    return
+                raise StreamInterrupted(
+                    "ffmpeg did not report a frame geometry within "
+                    f"{self.startup_timeout:.1f}s; refusing to assume the calibrated "
+                    f"{self.width}x{self.height}")
+            decoded_width, decoded_height = self._decoded_geometry()
+            frame_size = decoded_width * decoded_height * 3
+            self.decoded_size = (decoded_width, decoded_height)
             while not self._stop.is_set():
                 started = time.monotonic()
                 raw = bytearray()
