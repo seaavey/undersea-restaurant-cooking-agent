@@ -227,14 +227,24 @@ def test_a_confirmed_round_end_reports_measured_zero():
     assert clock.remaining_seconds() == 0.0
 
 
-def test_a_drained_repainted_bar_is_a_positive_end_observation():
-    """The bar's own round-end presentation (drained + orange) is measurable."""
+def test_a_drained_repainted_bar_is_only_an_end_candidate():
+    """A warm drained bar is ambiguous without the explicit end overlay."""
     clock = RoundClock(round_seconds=120, started_at=0.0)
     sample = clock.observe(_banner_frame(0.0, ended=True), now=120.0)
 
+    assert sample.state is ClockState.UNKNOWN
+    assert sample.remaining is None
+    assert sample.source == "banner_bar_ended_candidate"
+    assert clock.remaining_seconds() is None
+
+
+def test_only_explicit_round_result_overlay_can_confirm_end():
+    clock = RoundClock(round_seconds=120, started_at=0.0)
+    sample = clock.observe(_banner_frame(0.0, ended=True), now=120.0,
+                           round_end_confirmed=True)
     assert sample.state is ClockState.ENDED
     assert sample.remaining == 0.0
-    assert sample.source == "banner_bar_ended"
+    assert sample.source == "round_end_overlay"
 
 
 def test_a_round_end_is_sticky_across_later_unreadable_frames():
@@ -266,11 +276,23 @@ class TestAmberBarMustNotEndTheRound:
         )
         assert sample.remaining is not None and sample.remaining > 20
 
-    def test_a_drained_warm_bar_is_still_recognised_as_the_end(self):
+    def test_a_drained_warm_bar_remains_candidate_until_result_overlay(self):
         clock = RoundClock(round_seconds=120, started_at=0.0)
-        sample = clock.observe(_banner_frame(0.0, ended=True), now=120.0)
+        candidate = clock.observe(_banner_frame(0.0, ended=True), now=120.0)
+        assert candidate.state is ClockState.UNKNOWN
+        assert candidate.source == "banner_bar_ended_candidate"
+
+        # A later gameplay frame revokes the candidate; this state is not latched.
+        recovered = clock.observe(_banner_frame(BAR_FILL_FULL * 0.4), now=121.0)
+        assert recovered.state is ClockState.MEASURED
+        assert recovered.remaining is not None and recovered.remaining > 20
+
+    def test_a_result_overlay_confirms_the_drained_warm_bar(self):
+        clock = RoundClock(round_seconds=120, started_at=0.0)
+        sample = clock.observe(_banner_frame(0.0, ended=True), now=120.0,
+                               round_end_confirmed=True)
         assert sample.state is ClockState.ENDED
-        assert sample.source == "banner_bar_ended"
+        assert sample.source == "round_end_overlay"
 
 
 # ================================================================= 7. clock drift

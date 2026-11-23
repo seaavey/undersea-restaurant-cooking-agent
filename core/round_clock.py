@@ -29,6 +29,10 @@ reliable on real frames:
    reports `unreadable` for a real frame today and this module does not pretend
    otherwise.
 
+The previous v2 round showed that warm colour and absence of green were not
+sufficient to establish lifecycle end. A drained/warm bar is now an UNKNOWN
+candidate; only the explicit result-overlay observation can confirm ENDED.
+
 Consequences encoded below
 --------------------------
 * `RoundClock.sample()` returns a `ClockSample` whose `state` is one of
@@ -36,8 +40,9 @@ Consequences encoded below
 * `remaining_seconds()` returns `None` for `unknown` — the scheduler then skips
   its "can this dish finish" test rather than refusing every dish.
 * Only a **positive** round-end observation may report `ended` (and therefore
-  0.0). A collapsed bar is strong corroboration but is promoted to `ended` only
-  together with the round-end overlay signal that `main.py` already reads.
+  0.0). A drained/warm bar is an `UNKNOWN` end candidate; it is not independently
+  validated against live gameplay. The caller confirms only from the explicit
+  round-end overlay signal.
 * A configured round length is an `estimated` prior: it can be spent, and once
   spent the state becomes `unknown`, never `ended`.
 """
@@ -188,14 +193,11 @@ def measure_bar_fill(img: np.ndarray | None) -> BarReading:
         contiguous = bool(starts_left and density >= BAR_MIN_CONTIGUITY)
 
     confidence = 0.0
-    # The separator, measured on three real frames: a LIVE bar always contains
-    # green columns (217 at round start, and the mid-drain amber bar measured
-    # 0.431 fill WITH green), while both round-end frames contain ZERO green
-    # columns and only warm (amber/red) ones -- 123 and 76 warm columns at 0.56
-    # and 0.35 fill. Extent therefore cannot separate them; absence of green can.
+    # The warm drained bar is an END_CANDIDATE, not a terminal signal. Only an
+    # independently observed result overlay can make ENDED authoritative.
     if warm_frac >= BAR_END_COLOUR_ABOVE and not has_green:
         return BarReading(round(fill, 3), 0.9, round(red_frac, 3), False,
-                          source="banner_bar_ended", ended_presentation=True)
+                          source="banner_bar_ended_candidate", ended_presentation=True)
     if contiguous:
         # A contiguous run is the strongest evidence available from this bar.
         confidence = min(1.0, 0.5 + 0.5 * density)
@@ -256,15 +258,13 @@ class RoundClock:
 
         reading = measure_bar_fill(img)
         if reading.ended_presentation:
-            # The bar itself says the round is over: drained and repainted. This
-            # is a positive observation, not a missing reading, so it outranks the
-            # elapsed estimate. It still is not `ENDED` on its own — the caller
-            # confirms with the round-end overlay — but reporting 0.0 here is
-            # measured, not invented.
-            self._last = ClockSample(ClockState.ENDED, 0.0, fraction=BAR_FILL_EMPTY,
+            # The drained/warm bar is only a candidate. It is neither an end
+            # confirmation nor a useful time estimate until a separate overlay
+            # detector confirms the result screen.
+            self._last = ClockSample(ClockState.UNKNOWN, None,
+                                     fraction=reading.fill,
                                      confidence=reading.confidence,
                                      source=reading.source, observed_at=now)
-            self._ended = True
             return self._last
         if reading.usable:
             fill = reading.fill

@@ -97,11 +97,11 @@ def test_serve_confirmed_when_quantity_decreases():
     assert "no matching item decrease" in reason
 
 
-def test_serve_confirmed_when_card_disappears():
+def test_serve_on_card_disappearance_remains_ambiguous():
     agent, _ = serve_agent([observation([slot("c1", "burger")]), observation([])])
     ok, reason = agent._confirm_serve(Action("SERVE_CUSTOMER", customer="c1", item="burger"))
-    assert ok is True
-    assert "disappeared" in reason
+    assert ok is False
+    assert "ambiguous" in reason
 
 
 def test_serve_not_confirmed_on_unrelated_dish():

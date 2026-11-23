@@ -202,8 +202,8 @@ def test_cooking_agent_prunes_departed_customers_and_confirms_from_after_frame()
         Action("SERVE_CUSTOMER", customer="customer_slot_0", item="soda"),
         execution=SimpleNamespace(after_frame=frame_b),
     )
-    assert ok is True
-    assert "disappeared" in reason
+    assert ok is False
+    assert "ambiguous" in reason
     assert cap.calls == 0
 
     # New customer spawns after pruning -> not blocked by stale customer_slot_0 delivery
@@ -356,9 +356,13 @@ def test_serve_step_recovers_via_confirm_serve_only_on_region_unchanged():
     agent1.start()
     step1 = agent1.step()
     assert step1.action is not None and step1.action.type == "SERVE_CUSTOMER"
-    assert step1.execution.ok is True
-    assert step1.execution.error == ""
-    assert agent1.metrics["served"] == 1
+    assert step1.execution is not None
+    # Card disappearance is ambiguous, even when the target-region diff triggers
+    # semantic verification; one recapture is performed and the gesture is not resent.
+    assert step1.execution.ok is False
+    assert "ambiguous" in step1.execution.error
+    assert agent1.metrics["served"] == 0
+    assert agent1.metrics["serve_unknown"] == 1
 
     # Case 2: GuardError must NEVER call _confirm_serve or succeed
     sched2 = Scheduler(Planner(book, {"serve_dedupe_window_seconds": 4.0}))
@@ -929,10 +933,10 @@ def test_cooking_agent_reuses_prefetched_observation_after_confirmed_serve():
         {"round_seconds_default": 90, "session_seconds": 300},
     )
     agent.start()
-    agent.step()  # capture f0 (+1 detect) -> serve -> _confirm_serve detects f1 (+1 detect = 2)
+    agent.step()  # capture f0 -> ambiguous card disappearance in f1
     assert det.calls == 2
-    assert agent._prefetched_observation is obs_after
-    agent.step()  # next tick must reuse cached obs_after on f1 WITHOUT calling detect again
-    assert det.calls == 2
+    assert agent._prefetched_observation is None
+    agent.step()  # ambiguous evidence is not cached as a successful serve
+    assert det.calls >= 3
     assert agent.metrics["frames"] == 2
 

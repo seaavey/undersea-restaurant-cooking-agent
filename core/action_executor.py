@@ -65,6 +65,7 @@ class ExecutionResult:
     error: str = ""
     attempts: int = 1
     after_frame: Any | None = None
+    dispatched: bool = False
     #: Wall time of the gesture itself (tap/drag/swipe sent to the device).
     #: Kept separate from verification so a report can say where an action's
     #: ~1 s actually went instead of lumping both into one number.
@@ -83,6 +84,7 @@ class ExecutionResult:
             "point": self.point.as_tuple() if self.point else None,
             "error": self.error,
             "attempts": self.attempts,
+            "dispatched": self.dispatched,
         }
 
 
@@ -437,8 +439,8 @@ class ActionExecutor:
                 self.journal.note_verified(action_id, action.type, verified=ok,
                                            reason=note, changed=changed)
             res = ExecutionResult(action=action, ok=ok, changed=changed, point=point,
-                                  duration=time.monotonic() - start,
-                                  error="" if ok else note, after_frame=after,
+                                  duration=time.monotonic() - start, error="" if ok else note,
+                                  after_frame=after, dispatched=True,
                                   dispatch_seconds=dispatch_seconds,
                                   verify_seconds=verify_seconds)
             self.log.append(res)

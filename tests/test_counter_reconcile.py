@@ -43,6 +43,17 @@ def test_a_vanished_card_is_only_a_weak_proof():
     assert classify_verify_reason("customer_slot_0 card disappeared") == WEAK_PROOF
 
 
+def test_card_disappearance_does_not_increment_verified_serve_counter():
+    r = CounterReconciler()
+    r.on_event("action", _action(ok=False, error="ambiguous card disappearance"))
+    r.on_event("serve_verify", {
+        "customer": "c0", "ok": False, "source": "after_frame",
+        "outcome": "unknown", "reason": "c0 card disappeared; serve outcome ambiguous",
+    })
+    assert r.counters.verified_ok == 0
+    assert r.counters.weak_proofs == 0
+
+
 def test_a_rejection_reason_is_classified_as_no_decrease():
     reason = "customer_slot_2 card has no matching item decrease"
     assert classify_verify_reason(reason) == "no_decrease"

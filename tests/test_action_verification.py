@@ -36,7 +36,9 @@ def test_unrelated_food_and_other_customer_do_not_verify():
 
 def test_disappearance_and_confidence_floor():
     gone = diff_cards([card("a", burger=1)], [])[0]
-    assert gone.card_gone and verify_serve("a", "burger", [gone])[0]
+    ok, reason = verify_serve("a", "burger", [gone])
+    assert not ok
+    assert "ambiguous" in reason
     weak = CardDelta("a", (("burger", 2),), (("burger", 1),), False, 0.69)
     assert not verify_serve("a", "burger", [weak])[0]
 

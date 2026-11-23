@@ -103,6 +103,7 @@ class CookingAgent:
         self._prefetched_frame: Any | None = None
         self._prefetched_observation: GameObservation | None = None
         self._last_serve_card_gone: bool = False
+        self._serve_outcome: str | None = None
         # Customers seen in the previous frame. A card that vanishes without the
         # agent serving it is an abandoned order (the user's "customer kabur"),
         # which no metric counted before.
@@ -130,6 +131,15 @@ class CookingAgent:
             "verified": 0,
             "failed_actions": 0,
             "served": 0,
+            "serve_confirmed": 0,
+            "serve_probable": 0,
+            "serve_failed": 0,
+            "serve_expired": 0,
+            "serve_unknown": 0,
+            "serve_planned": 0,
+            "serve_dispatched": 0,
+            "serve_verification_checks": 0,
+            "serve_verification_retries": 0,
             "abandoned": 0,
             "recoveries": 0,
             "jev_calls": 0,
@@ -302,6 +312,8 @@ class CookingAgent:
             self._set(State.DECIDE, "observed")
             t_decide = time.perf_counter_ns()
             action = self._decide()
+            if self._prefetched_observation is not None and self._prefetched_observation is self.observation:
+                self._prefetched_observation = None
             self._record("plan", t_decide)
             if action is None:
                 self._set(State.OBSERVE, "no action")
@@ -328,6 +340,7 @@ class CookingAgent:
             self._set(State.VERIFY, action.type)
             ok = bool(getattr(execution, "ok", False))
             self._last_serve_card_gone = False
+            self._serve_outcome = None
             serve_unchanged = (
                 action.type == "SERVE_CUSTOMER"
                 and not ok
@@ -345,6 +358,19 @@ class CookingAgent:
                         execution.ok = False
                     if hasattr(execution, "error"):
                         execution.error = note
+            if action.type == "SERVE_CUSTOMER":
+                self.metrics["serve_planned"] += 1
+                self.metrics["serve_dispatched"] += int(bool(getattr(execution, "dispatched", False)))
+                if self._serve_outcome == "probable_success":
+                    self.metrics["serve_probable"] += 1
+                elif self._serve_outcome == "confirmed_success":
+                    self.metrics["serve_confirmed"] += 1
+                elif self._serve_outcome == "expired":
+                    self.metrics["serve_expired"] += 1
+                elif self._serve_outcome == "confirmed_failure":
+                    self.metrics["serve_failed"] += 1
+                else:
+                    self.metrics["serve_unknown"] += 1
             self.scheduler.note_result(action, ok, now=self.clock.now())
             if ok and action.type == "SERVE_CUSTOMER" and action.customer:
                 # Remember who we just served: their card disappearing is a
@@ -355,6 +381,9 @@ class CookingAgent:
                 if st is not None:
                     st.served.pop(action.customer, None)
                     st.delivered.pop(action.customer, None)
+            if ok and action.type == "SERVE_CUSTOMER" and self._serve_outcome == "probable_success":
+                self._prefetched_frame = getattr(execution, "after_frame", None)
+                self._prefetched_observation = self.observation
             if action.type in {"WAIT", "REOBSERVE"}:
                 self._prefetched_frame = None
                 self._prefetched_observation = None
@@ -417,13 +446,15 @@ class CookingAgent:
         return action
 
     def _confirm_serve(self, action: Action, execution: Any | None = None) -> tuple[bool, str]:
-        """Re-read the frame and require the customer's card to change.
+        """Re-read the post-action frame without overstating its evidence.
 
-        A serve is never accepted because the screen moved: the requested dish
-        must be consumed (count decrease) or the card must disappear. When the
-        second look is unreadable the serve stays unconfirmed.
+        `serve_outcome` distinguishes item-count changes from ambiguous card
+        disappearance. This path has no independent game-score signal, so it
+        cannot promote a count decrease to confirmed success or infer expiration.
         """
-        from .action_verification import diff_cards, verify_serve
+        from .action_verification import (
+            ServeOutcome, classify_serve, diff_cards,
+        )
 
         before = self.observation
         if before is None:
@@ -438,30 +469,43 @@ class CookingAgent:
             except Exception as exc:  # noqa: BLE001 - unverified is the safe verdict
                 return False, f"serve verification failed: {exc}"
             deltas = diff_cards(before.customers, after.customers)
-            ok, reason = verify_serve(action.customer or "", action.item, deltas)
+            self.metrics["serve_verification_checks"] += 1
+            verification = classify_serve(action.customer or "", action.item, deltas)
+            ok, reason = verification.outcome is ServeOutcome.PROBABLE_SUCCESS, verification.reason
+            self._serve_outcome = verification.outcome.value
             self.log("serve_verify", {"customer": action.customer, "item": action.item,
                                       "ok": ok, "reason": reason, "source": "after_frame",
+                                      "outcome": verification.outcome.value,
+                                      "evidence": verification.evidence,
                                       "deltas": [(d.customer, d.consumed(), d.card_gone) for d in deltas]})
             if ok:
-                self.observation = after
-                self._prefetched_frame = exec_after
-                self._prefetched_observation = after
-                self._last_serve_card_gone = any(
-                    d.customer == (action.customer or "") and d.card_gone for d in deltas
-                )
+                if verification.evidence == "item_count_decreased":
+                    self.observation = after
+                    self._prefetched_frame = exec_after
+                    self._prefetched_observation = after
+                    self._last_serve_card_gone = False
+                    self._serve_outcome = "probable_success"
                 return ok, reason
-
-        if checked_after_frame:
+            if verification.evidence == "card_disappeared":
+                return False, reason
             time.sleep(0.20)
+        if checked_after_frame:
+            self.metrics["serve_verification_checks"] += 1
         try:
             after_frame = self.capture.capture()
             after = self.detector.detect(after_frame)
         except Exception as exc:  # noqa: BLE001 - unverified is the safe verdict
             return False, f"serve verification failed: {exc}"
         deltas = diff_cards(before.customers, after.customers)
-        ok, reason = verify_serve(action.customer or "", action.item, deltas)
+        self.metrics["serve_verification_checks"] += 1
+        self.metrics["serve_verification_retries"] += int(checked_after_frame)
+        verification = classify_serve(action.customer or "", action.item, deltas)
+        ok, reason = verification.outcome is ServeOutcome.PROBABLE_SUCCESS, verification.reason
+        self._serve_outcome = verification.outcome.value
         self.log("serve_verify", {"customer": action.customer, "item": action.item,
                                   "ok": ok, "reason": reason, "source": "recapture",
+                                  "outcome": verification.outcome.value,
+                                  "evidence": verification.evidence,
                                   "deltas": [(d.customer, d.consumed(), d.card_gone) for d in deltas]})
         if ok:
             self.observation = after
@@ -609,10 +653,9 @@ class CookingAgent:
         (`shop_state.round_seconds`) keeps hard-stopping at 0.0, because there
         the round really is over.
 
-        When a `RoundClock` is attached it wins: it reads the game's own banner
-        bar, so its answer is a measurement rather than a prior. Only it may
-        report a measured `0.0` without a round-end overlay, because only it can
-        observe the bar drained and repainted.
+        When a `RoundClock` is attached it wins: measured bar fractions remain
+        estimates in seconds unless a countdown source is validated. Only a
+        confirmed result overlay may report a terminal zero.
         """
         if self.round_clock is not None:
             # A measured clock is strictly better evidence than any prior, so it
@@ -663,10 +706,16 @@ class CookingAgent:
 
     def summary(self) -> dict[str, Any]:
         self.metrics["entry"] = self.entry_status
+        metrics = dict(self.metrics)
+        classified = sum(metrics[key] for key in (
+            "serve_confirmed", "serve_probable", "serve_failed", "serve_expired",
+            "serve_unknown",
+        ))
+        metrics["serve_unknown"] += max(0, metrics["serve_planned"] - classified)
         out = {
             "state": self.state.value,
             "steps": self.steps,
-            "metrics": dict(self.metrics),
+            "metrics": metrics,
             "pending_jobs": self.scheduler.pending_jobs(),
             "failures": dict(self.scheduler.failures),
             "abandoned": list(self.abandoned),

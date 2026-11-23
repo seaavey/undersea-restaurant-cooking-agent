@@ -1,4 +1,24 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
+from enum import Enum
+
+
+class ServeOutcome(str, Enum):
+    """Evidence strength for a serve attempt, independent of gesture dispatch."""
+
+    CONFIRMED_SUCCESS = "confirmed_success"
+    PROBABLE_SUCCESS = "probable_success"
+    CONFIRMED_FAILURE = "confirmed_failure"
+    EXPIRED = "expired"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class ServeVerification:
+    outcome: ServeOutcome
+    reason: str
+    evidence: str
 
 
 @dataclass(frozen=True)
@@ -39,21 +59,49 @@ def diff_cards(before: list, after: list, min_confidence: float = 0.7) -> list[C
     return deltas
 
 
-def verify_serve(action_customer: str, action_item: str | None, deltas: list[CardDelta],
-                 min_confidence: float = 0.7) -> tuple[bool, str]:
+def classify_serve(action_customer: str, action_item: str | None,
+                   deltas: list[CardDelta], min_confidence: float = 0.7) -> ServeVerification:
+    """Classify observed card evidence conservatively.
+
+    A matching item-count decrease is probable: it shows the ordered item left
+    the card but not that the game awarded a point. A disappeared card is
+    ambiguous between service and expiration. CardDelta contains no separate
+    expiration signal, so EXPIRED/CONFIRMED_FAILURE cannot be inferred here.
+    """
     delta = next((d for d in deltas if d.customer == action_customer), None)
     if delta is None:
-        return False, f"no card delta for {action_customer}"
+        return ServeVerification(ServeOutcome.UNKNOWN,
+                                f"no card delta for {action_customer}", "none")
     if delta.screen_confidence < min_confidence:
-        return False, f"{action_customer} card confidence below threshold"
+        return ServeVerification(ServeOutcome.UNKNOWN,
+                                f"{action_customer} card confidence below threshold",
+                                "low_confidence")
     if delta.card_gone:
-        return True, f"{action_customer} card disappeared"
+        return ServeVerification(ServeOutcome.UNKNOWN,
+                                f"{action_customer} card disappeared; serve outcome ambiguous",
+                                "card_disappeared")
     consumed = delta.consumed()
     if action_item is not None and consumed.get(action_item, 0) >= 1:
-        return True, f"{action_customer} {action_item} count decreased"
+        return ServeVerification(ServeOutcome.PROBABLE_SUCCESS,
+                                f"{action_customer} {action_item} count decreased",
+                                "item_count_decreased")
     if action_item is None and consumed:
-        return True, f"{action_customer} order count decreased"
-    return False, f"{action_customer} card has no matching item decrease"
+        return ServeVerification(ServeOutcome.PROBABLE_SUCCESS,
+                                f"{action_customer} order count decreased",
+                                "order_count_decreased")
+    return ServeVerification(ServeOutcome.UNKNOWN,
+                            f"{action_customer} card has no matching item decrease",
+                            "unchanged")
 
 
-__all__ = ["CardDelta", "diff_cards", "verify_serve"]
+def verify_serve(action_customer: str, action_item: str | None,
+                 deltas: list[CardDelta], min_confidence: float = 0.7) -> tuple[bool, str]:
+    """Backward-compatible bool API; only probable item consumption returns True."""
+    result = classify_serve(action_customer, action_item, deltas, min_confidence)
+    return result.outcome is ServeOutcome.PROBABLE_SUCCESS, result.reason
+
+
+__all__ = [
+    "CardDelta", "ServeOutcome", "ServeVerification", "diff_cards",
+    "classify_serve", "verify_serve",
+]
