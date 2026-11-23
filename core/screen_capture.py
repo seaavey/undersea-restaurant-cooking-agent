@@ -234,6 +234,7 @@ class BufferedFrame:
     height: int = 0
     source: str = ""
     decode_seconds: float = 0.0
+    record: FrameRecord | None = None
 
     def age(self, now: float | None = None) -> float:
         moment = time.monotonic() if now is None else now
@@ -272,7 +273,7 @@ class LatestFrameBuffer:
 
     def publish(self, bgr, captured_at: float | None = None, *,
                 width: int = 0, height: int = 0, source: str = "",
-                decode_seconds: float = 0.0) -> None:
+                decode_seconds: float = 0.0, record: FrameRecord | None = None) -> None:
         pixels = bgr.copy() if hasattr(bgr, "copy") else bgr
         with self._condition:
             self._sequence += 1
@@ -287,6 +288,7 @@ class LatestFrameBuffer:
                 height=height,
                 source=source,
                 decode_seconds=decode_seconds,
+                record=record,
             )
             self._condition.notify_all()
 
@@ -825,7 +827,6 @@ class AsyncCapture:
         self._stop = threading.Event()
         self._error: Exception | None = None
         self._last_sequence = 0
-        self._last_record: FrameRecord | None = None
         self.capture_failures = 0
 
     @property
@@ -853,9 +854,10 @@ class AsyncCapture:
                         return
                     continue
                 self._error = None
-                self._last_record = record
-                self.buffer.publish(record.bgr, width=record.width,
-                                    height=record.height, source=record.source)
+                prior_age = record.meta.get("frame_age", 0.0)
+                self.buffer.publish(record.bgr, captured_at=time.monotonic() - prior_age,
+                                    width=record.width, height=record.height,
+                                    source=record.source, record=record)
                 if self.poll_interval:
                     self._stop.wait(self.poll_interval)
         finally:
@@ -871,16 +873,18 @@ class AsyncCapture:
         self._last_sequence = frame.sequence
         age = frame.age()
         self.freshness.check(age)
-        record = self._last_record
+        record = frame.record
         return FrameRecord(
             png=record.png if record is not None else b"",
-            timestamp=wall(), width=frame.width, height=frame.height,
+            timestamp=record.timestamp if record is not None else wall(),
+            width=frame.width, height=frame.height,
             source=frame.source or self.name,
-            meta={"capture_latency": 0.0,
-                  "decode_latency": frame.decode_seconds,
+            meta={**(record.meta if record is not None else {}),
+                  "capture_latency": 0.0,
                   "frame_age": age,
                   "frame_age_semantics": "host_reception",
                   "sequence": frame.sequence,
+                  "dropped_frames": frame.dropped_frames,
                   "provider": self.name},
             bgr=frame.bgr,
         )

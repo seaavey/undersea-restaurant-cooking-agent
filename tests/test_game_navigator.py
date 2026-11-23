@@ -301,7 +301,11 @@ def test_wait_ignores_unknown_transition_frames_and_reaches_the_settled_screen()
     assert result.status == "entry_ready"
 
 
-def test_mulai_tap_does_not_accept_the_entry_page_as_success():
+def test_mulai_tap_does_not_accept_the_entry_page_as_success(tmp_path):
+    from core.action_journal import ActionJournal
+    from core.ticket_guard import TicketReading
+
+    journal = ActionJournal(tmp_path / "action_journal-nav.jsonl")
     # Bug that hit a live run: UNDERSEA_RESTAURANT was in the wanted set, so the
     # tap was reported as "reached UNDersea" while the page was still drawn and
     # the run never learned whether the ticket bought a session.
@@ -333,7 +337,8 @@ def test_mulai_tap_does_not_accept_the_entry_page_as_success():
                         config={"dry_run": False, "poll_interval": 0,
                                 "transition_timeout": 5, "max_steps": 4,
                                 "allow_ticket_spend": True},
-                        sleep=lambda s: None)
+                        sleep=lambda s: None, journal=journal,
+                        ticket_reader=lambda: TicketReading(2, 0.9, round_cost=1))
     nav.engine.library.templates["button:mulai"].path = _MetaPath(
         {"source_box": {"x": 1301, "y": 620, "w": 207, "h": 54},
          "calibration_size": [1612, 720], "threshold": 0.80})
@@ -341,6 +346,11 @@ def test_mulai_tap_does_not_accept_the_entry_page_as_success():
     assert result.final_state == GAMEPLAY_CONFIRMED
     assert result.gameplay_proven is True
     assert result.ticket_spent is True
+
+    records = journal.records()
+    assert [record["stage"] for record in records] == ["intent", "dispatched", "verified"]
+    assert {record["action_type"] for record in records} == {"TAP_MULAI"}
+    assert journal.recovery_blocker() is None
 
 
 def test_emergency_stop_halts_the_run():

@@ -155,3 +155,16 @@ def test_a_crash_after_the_tap_is_journaled_as_dispatch_uncertain(tmp_path):
         "a raise after the tap must be recorded as an uncertain dispatch; "
         f"recorded stages were {[r['stage'] for r in journal.records()]}"
     )
+
+
+def test_a_refused_gesture_has_no_dispatch_record(tmp_path):
+    journal = ActionJournal(tmp_path / "journal.jsonl")
+    controller = _Controller([])
+    executor = ActionExecutor(controller, _Capture(), LayoutProfile(),
+                              config={"dry_run": False}, journal=journal)
+    action = Action("SERVE_CUSTOMER", customer="customer_slot_0", item="burger")
+    result = executor.execute(action, obs_view={"customers": [{"id": "customer_slot_0",
+                                                              "tap": [200, 200]}]})
+    assert not result.dispatched
+    assert not controller.taps
+    assert journal.records() == []

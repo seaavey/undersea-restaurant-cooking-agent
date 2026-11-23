@@ -136,7 +136,7 @@ def test_executor_taps_in_display_pixels_when_the_frame_was_downscaled(monkeypat
         frame=frame,
     )
 
-    assert result.ok is True
+    assert result.visual_ok is True and result.ok is False
     assert controller.taps, "the mapped tap must be sent"
     x, y = controller.taps[0]
     assert (x, y) != (480, 214), "frame coordinates must not be sent verbatim"

@@ -587,3 +587,26 @@ def test_frame_image_prefers_the_decoded_array_for_streamed_frames():
     img = np.full((H, W, 3), 42, dtype=np.uint8)
     record = FrameRecord(png=b"", timestamp=0.0, width=W, height=H, bgr=img)
     assert frame_image(record) is img
+
+
+def test_async_capture_keeps_metadata_and_png_with_the_selected_frame(monkeypatch):
+    from core.screen_capture import encode_png
+    from core.types import FrameRecord
+
+    capture = AsyncCapture(inner=None)
+    first = FrameRecord(encode_png(np.zeros((4, 5, 3), dtype=np.uint8)), 1, 5, 4,
+                        "scrcpy", {"display_size": [10, 8]})
+    second = FrameRecord(encode_png(np.ones((4, 5, 3), dtype=np.uint8)), 2, 5, 4)
+    capture.buffer.publish(first.bgr, width=5, height=4, source=first.source, record=first)
+    read = capture.buffer.latest
+
+    def publish_after_read(*args, **kwargs):
+        selected = read(*args, **kwargs)
+        capture.buffer.publish(second.bgr, width=5, height=4, record=second)
+        return selected
+
+    monkeypatch.setattr(capture.buffer, "latest", publish_after_read)
+    result = capture.capture()
+    assert result.png == first.png
+    assert result.timestamp == first.timestamp
+    assert result.meta["display_size"] == [10, 8]

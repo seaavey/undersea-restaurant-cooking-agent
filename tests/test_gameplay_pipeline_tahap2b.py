@@ -142,7 +142,7 @@ def test_action_executor_drag_uses_ready_sources_blocks_forbidden_and_returns_af
         "ready_sources": {"pizza": [[748, 612]], "soda": [[256, 367]]},
     }
     res = executor.execute(Action("SERVE_CUSTOMER", customer="customer_slot_0", item="pizza"), obs, frame=before_frame)
-    assert res.ok is True
+    assert res.visual_ok is True and res.ok is False
     assert ctrl.drags == [(748, 612, 601, 241, 380)]
     assert ctrl.taps == []
     assert res.after_frame is after_frame
@@ -821,7 +821,7 @@ def test_action_executor_serve_with_recreate_on_serve_blocks_forbidden_and_skips
         "recreate_sequences": {"pizza": [[682, 388], [682, 464], [805, 385]]},
     }
     res = ex.execute(Action("SERVE_CUSTOMER", customer="customer_slot_0", item="pizza"), obs_view, frame=before_rec)
-    assert res.ok is True
+    assert res.visual_ok is True and res.ok is False
     assert ctrl.drag_taps == [(754, 559, 601, 241, 280, [(682, 388), (682, 464), (805, 385)], 0.08, 0.12, 0.28)]
     assert ctrl.drags == []
     assert logs[-1]["gesture"] == "drag_and_tap_sequence"
@@ -855,7 +855,8 @@ def test_action_executor_serve_with_recreate_on_serve_blocks_forbidden_and_skips
                 "recreate_on_serve": True, "dry_run": False},
     )
     ex_end.settle = 0.0
-    assert ex_end.execute(act_end, obs_view, frame=before_rec).ok is True
+    end_result = ex_end.execute(act_end, obs_view, frame=before_rec)
+    assert end_result.visual_ok is True and end_result.ok is False
     assert ctrl_end.drag_taps == [] and ctrl_end.drags == [(754, 559, 601, 241, 280)]
 
 

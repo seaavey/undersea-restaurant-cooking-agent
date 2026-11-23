@@ -631,7 +631,8 @@ class TicketGuard:
         before = None
         try:
             t_read0 = time.monotonic()
-            before = self.read_ticket()
+            before = (self.read_entry_affordable() if self.journal is not None
+                      else self.read_ticket())
             self.log(f"ticket precheck {time.monotonic() - t_read0:.2f}s (outside the budget)")
         except Exception as exc:  # noqa: BLE001
             events.append(f"ticket read before failed: {exc}")
@@ -643,6 +644,10 @@ class TicketGuard:
             return BoundedSession(started=False, killed=False, session_seconds=0.0,
                                   body_seconds=0.0, ticket_before=before,
                                   detail="ticket precheck refused; no tap", events=events)
+        if self.journal is not None and before.affordable is not True:
+            return BoundedSession(started=False, killed=False, session_seconds=0.0,
+                                  body_seconds=0.0, ticket_before=before,
+                                  detail="round cost unknown or unaffordable; no tap", events=events)
         t_tap = time.monotonic()
         deadline = t_tap + float(max_seconds)
         point = self.entry_point()

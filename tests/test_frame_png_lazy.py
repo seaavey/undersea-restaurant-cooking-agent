@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from core.screen_capture import frame_image
+from core.screen_capture import encode_png, frame_image
 from core.types import FrameRecord
 
 
@@ -47,8 +47,9 @@ def test_as_png_is_cached_so_a_recorder_does_not_repay_the_encode():
 
 def test_as_png_returns_existing_bytes_untouched_when_png_was_supplied():
     """An ADB PNG frame must not be re-encoded."""
-    frame = FrameRecord(png=b"already-png", timestamp=0.0, width=64, height=48)
-    assert frame.as_png() == b"already-png"
+    png = encode_png(np.zeros((48, 64, 3), dtype=np.uint8))
+    frame = FrameRecord(png=png, timestamp=0.0, width=64, height=48)
+    assert frame.as_png() is png
 
 
 def test_as_png_with_neither_png_nor_bgr_raises_instead_of_inventing_a_frame():
@@ -56,6 +57,6 @@ def test_as_png_with_neither_png_nor_bgr_raises_instead_of_inventing_a_frame():
     try:
         frame.as_png()
     except ValueError as exc:
-        assert "no pixels" in str(exc).lower() or "cannot" in str(exc).lower()
+        assert "no valid bgr pixels" in str(exc).lower()
     else:  # pragma: no cover
         raise AssertionError("a frame with no pixels must not yield PNG bytes")
