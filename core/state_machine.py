@@ -335,6 +335,8 @@ class CookingAgent:
                 if action.type not in {"WAIT", "REOBSERVE"}:
                     self.recorder.count("commands")
 
+            if action.type == "SERVE_CUSTOMER":
+                self.metrics["serve_planned"] += 1
             self._set(State.ACT, action.type)
             t_action = time.perf_counter_ns()
             execution = self.executor.execute(action, self.observation.as_dict(), frame=self.frame)
@@ -354,7 +356,8 @@ class CookingAgent:
                 and "target region unchanged" in str(getattr(execution, "error", ""))
             )
             serve_observable = (
-                getattr(execution, "dispatched", False)
+                (getattr(execution, "dispatched", False)
+                 or getattr(execution, "visual_ok", None) is not None)
                 and getattr(execution, "after_frame", None) is not None
             )
             note = getattr(execution, "error", "")
@@ -374,13 +377,12 @@ class CookingAgent:
                 outcome = self._serve_outcome or "unknown"
                 action_id = getattr(execution, "action_id", None)
                 journal = getattr(self.executor, "journal", None)
-                if action_id and getattr(execution, "dispatched", False):
+                dispatched = bool(getattr(execution, "dispatched", False))
+                self.metrics["serve_dispatched"] += int(dispatched)
+                if action_id:
                     execution.semantic_outcome = outcome
-                    if journal is not None:
-                        journal.note_semantic(action_id, action.type, outcome,
-                                              note)
-                self.metrics["serve_planned"] += 1
-                self.metrics["serve_dispatched"] += int(bool(getattr(execution, "dispatched", False)))
+                    if journal is not None and dispatched:
+                        journal.note_semantic(action_id, action.type, outcome, note)
                 if self._serve_outcome == "probable_success":
                     self.metrics["serve_probable"] += 1
                 elif self._serve_outcome == "confirmed_success":

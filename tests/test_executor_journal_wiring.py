@@ -168,3 +168,16 @@ def test_a_refused_gesture_has_no_dispatch_record(tmp_path):
     assert not result.dispatched
     assert not controller.taps
     assert journal.records() == []
+
+
+def test_dry_run_has_an_action_id_but_no_physical_dispatch_event(tmp_path):
+    journal = ActionJournal(tmp_path / "journal.jsonl")
+    controller = _Controller([])
+    controller.dry_run = True
+    executor = ActionExecutor(controller, _Capture(), LayoutProfile(), journal=journal)
+    action = Action("SERVE_CUSTOMER", customer="customer_slot_0", item="burger")
+    result = executor.execute(action, obs_view={"customers": [{"id": "customer_slot_0",
+                                                              "tap": [100, 100]}]})
+    assert result.action_id
+    assert not result.dispatched
+    assert journal.records() == []

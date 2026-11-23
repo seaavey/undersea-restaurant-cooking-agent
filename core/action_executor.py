@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import inspect
 import time
-from uuid import uuid4
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
+from uuid import uuid4
 
 from .cooking_scheduler import Action
 from .geometry import CoordinateError, FrameMapper
@@ -67,15 +67,15 @@ class ExecutionResult:
     attempts: int = 1
     after_frame: Any | None = None
     dispatched: bool = False
-    action_id: str | None = None
-    semantic_outcome: str | None = None
-    visual_ok: bool | None = None
     #: Wall time of the gesture itself (tap/drag/swipe sent to the device).
     #: Kept separate from verification so a report can say where an action's
     #: ~1 s actually went instead of lumping both into one number.
     dispatch_seconds: float = 0.0
     #: Wall time of settle + post-action capture + region verification.
     verify_seconds: float = 0.0
+    action_id: str | None = None
+    semantic_outcome: str | None = None
+    visual_ok: bool | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -289,20 +289,21 @@ class ActionExecutor:
     def execute(self, action: Action, obs_view: dict[str, Any] | None = None,
                 frame: Any | None = None) -> ExecutionResult:
         start = time.monotonic()
+        action_id = uuid4().hex
         if action.type in {"WAIT", "REOBSERVE"}:
             return ExecutionResult(action=action, ok=True, changed=False, duration=0.0,
-                                   error="" if action.type == "WAIT" else "reobserve")
+                                   action_id=action_id, error="" if action.type == "WAIT" else "reobserve")
         key = action.key()
         if key in self._in_flight:
             return ExecutionResult(action=action, ok=False, changed=False, duration=0.0,
-                                   error="action already in flight (double-tap guard)")
-        self.guard.check_text(action.item or "", action.customer or "", action.station or "")
+                                   action_id=action_id, error="action already in flight (double-tap guard)")
         try:
+            self.guard.check_text(action.item or "", action.customer or "", action.station or "")
             points = self.resolve_tap_sequence(action, obs_view)
             point = points[0]
         except GuardError as exc:
             res = ExecutionResult(action=action, ok=False, changed=False,
-                                  duration=time.monotonic() - start, error=str(exc))
+                                  duration=time.monotonic() - start, action_id=action_id, error=str(exc))
             self.log.append(res)
             return res
 
@@ -347,7 +348,7 @@ class ActionExecutor:
                     self.guard.check_point(pt, width, height)
         except (GuardError, CoordinateError) as exc:
             res = ExecutionResult(action=action, ok=False, changed=False, point=point,
-                                  duration=time.monotonic() - start, error=str(exc))
+                                  duration=time.monotonic() - start, action_id=action_id, error=str(exc))
             self.log.append(res)
             return res
 
@@ -355,12 +356,13 @@ class ActionExecutor:
                 self._last[2] == self._identity(action) and \
                 (time.monotonic() - self._last[1]) < self.dedupe_window:
             res = ExecutionResult(action=action, ok=False, changed=False, point=point,
-                                  duration=0.0, error="duplicate tap suppressed")
+                                  duration=0.0, action_id=action_id, error="duplicate tap suppressed")
             self.log.append(res)
             return res
 
         self._in_flight.add(key)
-        action_id = uuid4().hex
+        simulated = getattr(self.controller, "dry_run", False) is True
+        journal = None if simulated else self.journal
         dispatched = False
         dispatch_attempted = False
         dispatch_seconds = 0.0
@@ -371,8 +373,8 @@ class ActionExecutor:
             # The intent goes to disk BEFORE the gesture: a crash between these
             # two lines must leave evidence that an irreversible input may have
             # been sent, so a restart can reconcile instead of repeating it.
-            if self.journal is not None:
-                self.journal.note_intent(action_id, action.type,
+            if journal is not None:
+                journal.note_intent(action_id, action.type,
                                          point=point.as_tuple(),
                                          gesture_kind=("drag" if source is not None else "tap"))
             gesture_started = time.monotonic()
@@ -408,11 +410,11 @@ class ActionExecutor:
                 self.controller.tap(point.x, point.y)
                 gesture = "tap"
             self._last = (point, time.monotonic(), self._identity(action))
-            dispatched = True
+            dispatched = not simulated
             dispatch_seconds = time.monotonic() - gesture_started
-            if self.journal is not None:
+            if journal is not None:
                 # "The gesture call returned" is not "the game reacted".
-                self.journal.note_dispatched(action_id, action.type, ok=True,
+                journal.note_dispatched(action_id, action.type, ok=True,
                                              gesture=gesture,
                                              dispatch_seconds=round(dispatch_seconds, 3))
             if self.tap_log_writer:
@@ -422,6 +424,7 @@ class ActionExecutor:
                     "point": point.as_tuple(),
                     "source": source.as_tuple() if source else None,
                     "gesture": gesture,
+                    "dispatched": dispatched,
                 }
                 if mapped_from is not None:
                     payload["mapped_from"] = mapped_from
@@ -440,27 +443,27 @@ class ActionExecutor:
             after = self.capture.capture()
             ok, changed, note = self._verify(action, obs_view, frame, after)
             verify_seconds = time.monotonic() - verify_started
-            if self.journal is not None:
+            if journal is not None:
                 if action.type == "SERVE_CUSTOMER":
-                    self.journal.note_visual(action_id, action.type, changed, note)
+                    journal.note_visual(action_id, action.type, changed, note)
                 else:
-                    self.journal.note_verified(action_id, action.type, verified=ok,
+                    journal.note_verified(action_id, action.type, verified=ok,
                                                reason=note, changed=changed)
             semantic_required = action.type == "SERVE_CUSTOMER"
             res = ExecutionResult(action=action, ok=ok and not semantic_required,
                                   visual_ok=ok, changed=changed, point=point,
                                   duration=time.monotonic() - start, error="" if ok else note,
-                                  after_frame=after, dispatched=True, action_id=action_id,
+                                  after_frame=after, dispatched=dispatched, action_id=action_id,
                                   dispatch_seconds=dispatch_seconds,
                                   verify_seconds=verify_seconds)
             self.log.append(res)
             return res
         except Exception as exc:  # noqa: BLE001 - surface as failed action
-            if self.journal is not None and dispatch_attempted and not dispatched:
-                self.journal.note_dispatch_uncertain(action_id, action.type, error=str(exc))
+            if journal is not None and dispatch_attempted and not dispatched:
+                journal.note_dispatch_uncertain(action_id, action.type, error=str(exc))
             res = ExecutionResult(action=action, ok=False, changed=False, point=point,
                                   duration=time.monotonic() - start, error=str(exc),
-                                  dispatched=dispatched, action_id=action_id if dispatch_attempted else None,
+                                  dispatched=dispatched, action_id=action_id,
                                   dispatch_seconds=dispatch_seconds)
             self.log.append(res)
             return res
