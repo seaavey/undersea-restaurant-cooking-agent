@@ -21,12 +21,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
 
 import cv2
 import numpy as np
 
-from .layout_profile import LayoutProfile
 from .types import Box, Detection
 from .vision_engine import VisionEngine
 

@@ -25,6 +25,7 @@ ROI_NAMES = (
     "inventory",     # ingredient shelf
     "safe",          # area where taps are always allowed
     "forbidden",     # never tap (shop/transaction buttons)
+    "shortage",      # the "Bahan tidak tersedia" banner
 )
 
 

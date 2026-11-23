@@ -28,9 +28,9 @@ from core.decision_engine import build_decision_engine
 from core.layout_profile import LayoutProfile
 from core.order_detector import OrderDetector
 from core.recipe_engine import RecipeBook
-from core.recorder import ReplayCapture, load_annotations, load_recording
-from core.screen_capture import crop_png, decode_png, diff_score, encode_png
-from core.state_machine import CookingAgent, State
+from core.recorder import load_annotations, load_recording
+from core.screen_capture import decode_png, encode_png
+from core.state_machine import CookingAgent
 from core.timing import Clock
 from core.vision_engine import TemplateLibrary, VisionEngine
 
@@ -84,7 +84,6 @@ class _ReplayCaptureShim:
 def evaluate_detections(frames, engine, detector, annotations, out_dir: Path | None) -> dict[str, Any]:
     stats = {"frames": 0, "customers_found": 0, "orders_found": 0, "order_correct": 0,
              "order_wrong": 0, "stations_found": 0, "misses": 0}
-    from core.screen_capture import decode_png
 
     for idx, frame in enumerate(frames):
         obs = detector.detect(frame)

@@ -1,0 +1,21 @@
+{
+  "name": "hud:digit_4",
+  "digit": "4",
+  "source_image": "assets/fixtures/real/lobby_01.png",
+  "source_box": {
+    "x": 1249,
+    "y": 24,
+    "w": 14,
+    "h": 18
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "threshold": 0.7,
+  "scales": [
+    1.0
+  ],
+  "grayscale": true,
+  "note": "held-out non-ticket HUD glyph (cash 4405)"
+}

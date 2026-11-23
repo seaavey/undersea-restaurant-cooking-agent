@@ -1,0 +1,23 @@
+{
+  "name": "button:mulai",
+  "source_image": "logs/capture/lobby_01.png",
+  "source_box": {
+    "x": 1257,
+    "y": 602,
+    "w": 276,
+    "h": 92
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "threshold": 0.85,
+  "scales": [
+    0.95,
+    1.0,
+    1.05
+  ],
+  "max_instances": 1,
+  "source_unavailable": true,
+  "source_unavailable_note": "source frame was deleted with logs/ and cannot be re-derived from a committed asset; this template is unverified against its original frame"
+}

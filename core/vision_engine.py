@@ -19,7 +19,7 @@ from typing import Any, Iterable
 import cv2
 import numpy as np
 
-from .types import Box, Detection, Point
+from .types import Box, Detection
 
 MATCH_METHODS = {
     "ccoeff_normed": cv2.TM_CCOEFF_NORMED,
@@ -37,11 +37,40 @@ class Template:
     grayscale: bool = True
     scales: tuple[float, ...] = (1.0,)
     max_instances: int = 4
+    #: Resized copies per scale, built once. `cv2.resize` on a 68x68 template is
+    #: cheap per call but a full frame scan asks for 25 of them, every frame.
+    #: Keyed by (scale, channels) because a grayscale frame and a colour frame
+    #: need different template shapes.
+    _resized: dict[tuple[float, int], np.ndarray] = field(
+        default_factory=dict, repr=False, compare=False)
 
     @property
     def size(self) -> tuple[int, int]:
         h, w = self.image.shape[:2]
         return w, h
+
+    def scaled_image(self, scale: float, channels: int) -> np.ndarray:
+        """Template resized to `scale`, cached per (scale, channels).
+
+        Returns the cached array by reference: callers must not mutate it, and
+        `cv2.matchTemplate` does not. The cache is per Template instance, and
+        templates are immutable after `TemplateLibrary.load()`.
+        """
+        source = self.image
+        key = (float(scale), int(channels))
+        cached = self._resized.get(key)
+        if cached is not None:
+            return cached
+        if scale == 1.0:
+            resized = source
+        else:
+            tw = max(1, int(round(source.shape[1] * scale)))
+            th = max(1, int(round(source.shape[0] * scale)))
+            down = scale < 1.0
+            resized = cv2.resize(source, (tw, th),
+                                 interpolation=cv2.INTER_AREA if down else cv2.INTER_LINEAR)
+        self._resized[key] = resized
+        return resized
 
 
 class TemplateLibrary:
@@ -122,50 +151,68 @@ class VisionEngine:
 
     def match_template(self, img: np.ndarray, template: Template,
                        region: Box | None = None,
-                       threshold: float | None = None) -> list[Detection]:
-        gt = self._prepare(img)
+                       threshold: float | None = None,
+                       prepared: np.ndarray | None = None) -> list[Detection]:
+        """Match one template in `region` at up to `len(template.scales)` scales.
+
+        `prepared` lets a caller pass an already-grey-converted (and optionally
+        already-cropped) array. `detect_any` uses it to convert the frame once
+        instead of once per template: `cvtColor` on a 1142x260 ROI measured
+        ~1.9 ms, so a 25-template scan was paying it 25 times per frame.
+
+        When `prepared` is supplied it must already correspond to `region`; the
+        caller owns that correspondence (see `detect_any`).
+        """
+        if prepared is not None:
+            gt = prepared
+            off_x = off_y = 0
+            if region is not None:
+                off_x, off_y = region.x, region.y
+        else:
+            gt = self._prepare(img)
+            off_x = off_y = 0
+            if region is not None:
+                h_img, w_img = gt.shape[:2]
+                r = region.clip(w_img, h_img)
+                if r.is_empty():
+                    return []
+                gt = gt[r.y:r.y2, r.x:r.x2]
+                off_x, off_y = r.x, r.y
+
         tt = template.image
         if gt.ndim == 2 and tt.ndim == 3:
             tt = cv2.cvtColor(tt, cv2.COLOR_BGR2GRAY)
         elif gt.ndim == 3 and tt.ndim == 2:
             tt = cv2.cvtColor(tt, cv2.COLOR_GRAY2BGR)
-        h_img, w_img = gt.shape[:2]
-        off_x = off_y = 0
-        if region is not None:
-            r = region.clip(w_img, h_img)
-            if r.is_empty():
-                return []
-            gt = gt[r.y:r.y2, r.x:r.x2]
-            off_x, off_y = r.x, r.y
 
         thr = template.threshold if threshold is None else threshold
         found: list[Detection] = []
         for scale in template.scales or (1.0,):
-            tw = max(1, int(round(tt.shape[1] * scale)))
-            th = max(1, int(round(tt.shape[0] * scale)))
-            if tw > gt.shape[1] or th > gt.shape[0]:
-                continue
-            if scale == 1.0:
+            if scale == 1.0 and tt.shape[:2] == template.image.shape[:2]:
                 scaled = tt
             else:
-                down = scale < 1.0
-                scaled = cv2.resize(tt, (tw, th),
-                                    interpolation=cv2.INTER_AREA if down else cv2.INTER_LINEAR)
-            res = cv2.matchTemplate(gt, scaled, self.method)
-            if self.method == cv2.TM_SQDIFF_NORMED:
-                score_map = 1.0 - res
-            else:
-                score_map = res
-            score_map = np.nan_to_num(score_map, nan=0.0, posinf=0.0, neginf=0.0)
-            hits = np.argwhere(score_map >= thr)
-            if hits.size == 0:
+                scaled = template.scaled_image(scale, gt.shape[2] if gt.ndim == 3 else 1)
+                if gt.ndim == 2 and scaled.ndim == 3:
+                    scaled = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY)
+                elif gt.ndim == 3 and scaled.ndim == 2:
+                    scaled = cv2.cvtColor(scaled, cv2.COLOR_GRAY2BGR)
+            tw, th = scaled.shape[1], scaled.shape[0]
+            if tw > gt.shape[1] or th > gt.shape[0]:
                 continue
-            values = score_map[score_map >= thr]
+            res = cv2.matchTemplate(gt, scaled, self.method)
+            score_map = (1.0 - res) if self.method == cv2.TM_SQDIFF_NORMED else res
+            # NaN never satisfies `>= thr`, so a single mask pass is both the
+            # correctness guard and the only array scan needed here.
+            mask = score_map >= thr
+            if not mask.any():
+                continue
+            hits = np.argwhere(mask)
+            values = score_map[mask]
             order = np.argsort(values)[::-1][: template.max_instances * 2]
             picked: list[Detection] = []
             for idx in order:
                 y, x = int(hits[idx][0]), int(hits[idx][1])
-                score = float(values[idx])
+                score = min(1.0, max(0.0, float(values[idx])))
                 box = Box(off_x + x, off_y + y, tw, th)
                 if any(_iou(box, p.box) > 0.35 for p in picked if p.box):
                     continue
@@ -195,12 +242,36 @@ class VisionEngine:
                    region: Box | None = None, exact: bool = True) -> list[Detection]:
         """Match one template per name. Names resolve against the library exactly,
         so asking for `product:*` can never accidentally run a `station:*` template.
+
+        `names=None` means "every template"; an empty list means "none". That
+        distinction matters: a missing prefix used to fall through to `or` and
+        scan the whole frame with all 16 templates (~2 s on 1612x720).
+
+        The region is cropped and grey-converted **once** here and reused for
+        every template; doing it per template was measurable waste (see
+        `match_template`). A region that clips to nothing returns no detections.
         """
+        if names is None:
+            names = self.library.names()
+        prepared: np.ndarray | None = None
+        if region is not None:
+            h_img, w_img = img.shape[:2]
+            r = region.clip(w_img, h_img)
+            if r.is_empty():
+                return []
+            crop = img[r.y:r.y2, r.x:r.x2]
+            prepared = self._prepare(crop)
+            region = r
+        elif self.grayscale and img.ndim == 3:
+            prepared = self._prepare(img)
         out: list[Detection] = []
-        for name in (names or self.library.names()):
+        for name in names:
             if exact and name not in self.library.templates:
                 continue
-            out.extend(self.detect(img, name, region))
+            template = self.library.templates.get(name)
+            if template is None:
+                continue
+            out.extend(self.match_template(img, template, region, prepared=prepared))
         return out
 
     def best(self, img, name: str, region: Box | None = None) -> Detection | None:

@@ -1,0 +1,29 @@
+{
+  "name": "nav:event_resto_tab",
+  "source_image": "logs/capture/navigator/20261122-204811/001_event_menu_OPEN_UNDERSEA.png",
+  "source_box": {
+    "x": 160,
+    "y": 310,
+    "w": 128,
+    "h": 68
+  },
+  "allowed_region": {
+    "x": 140,
+    "y": 140,
+    "w": 170,
+    "h": 340
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "note": "Left-sidebar tab for Restoran Bawah Laut; checked in observe() strictly AFTER button:mulai and nav:event so sibling Event tabs classify as EVENT_MENU without misclassifying lobby/entry.",
+  "threshold": 0.85,
+  "scales": [
+    1.0
+  ],
+  "max_instances": 1,
+  "grayscale": true,
+  "source_unavailable": true,
+  "source_unavailable_note": "source frame was deleted with logs/ and cannot be re-derived from a committed asset; this template is unverified against its original frame"
+}

@@ -1,11 +1,8 @@
 import cv2
 import numpy as np
-import pytest
 
-from core.layout_profile import LayoutProfile
-from core.order_detector import OrderDetector
 from core.types import Box, Detection
-from core.vision_engine import TemplateLibrary, TemporalTracker, VisionEngine
+from core.vision_engine import TemporalTracker, VisionEngine
 from tests import synthetic
 
 
@@ -58,12 +55,6 @@ def test_roi_scaling_across_resolution(tmp_path):
     hits = eng.detect(small, "order:burger")
     assert hits, "multiscale matching should handle 0.5x resolution"
     assert hits[0].box.w == 20
-
-
-def _ready_frame_and_engine(tmp_path):
-    eng = engine(tmp_path)
-    img = synthetic.frame(customers=["burger"], stations={"grill": 1.0, "fryer": 0.0})
-    return eng, img
 
 
 def _detector(tmp_path, profile=None):
@@ -139,7 +130,7 @@ def test_progress_color_reader(tmp_path):
     eng = engine(tmp_path)
     img = np.zeros((40, 200, 3), np.uint8)
     green = cv2.cvtColor(np.uint8([[[60, 220, 60]]]), cv2.COLOR_BGR2HSV)[0][0]
-    h, s, v = int(green[0]), int(green[1]), int(green[2])
+    h = int(green[0])
     img[10:30, 0:100] = (60, 220, 60)
     reading = eng.measure_progress(img, Box(0, 0, 200, 40), lower=(max(0, h - 10), 100, 100),
                                    upper=(min(179, h + 10), 255, 255))

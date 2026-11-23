@@ -1,0 +1,14 @@
+# Validated from manual gameplay recording logs/videos/demo-manual-20261122.mp4
+name: chicken
+validated: true
+serves: 1
+duration_hint: 1.7
+notes: "Measured on demo-manual-20261122.mp4: tap raw chicken bin -> fryer_L dial 1.3-1.7s -> tap basket to lift -> drag plate to customer."
+steps:
+  - op: assign_station
+    station: fryer_chicken
+    item: chicken
+  - op: collect
+    station: fryer_chicken
+  - op: serve
+    customer: any

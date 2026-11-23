@@ -127,7 +127,19 @@ class Detection:
 
 @dataclass
 class FrameRecord:
-    """A captured screen plus metadata. `png` is PNG-encoded bytes."""
+    """A captured screen plus metadata. `png` is PNG-encoded bytes.
+
+    `bgr` carries the decoded array when the capture backend already had it (the
+    raw-screencap path). Consumers that only need pixels should use `bgr` and
+    skip re-decoding the PNG: the encode/decode round trip cost ~0.18 s per tick
+    on the itel P661N.
+
+    A backend that already holds pixels may leave `png` empty and encode lazily
+    via `as_png()`. That matters: `cv2.imencode('.png', 1612x720, compression=1)`
+    measured **124.9 ms p50** on this host, and the streaming provider was paying
+    it on every frame purely so a recorder *might* want bytes. Vision reads
+    `bgr`; only `as_png()` callers pay the encode, once, cached.
+    """
 
     png: bytes
     timestamp: float
@@ -135,6 +147,32 @@ class FrameRecord:
     height: int = 0
     source: str = "adb"
     meta: dict[str, Any] = field(default_factory=dict)
+    bgr: Any | None = None
+    _png_cache: bytes | None = field(default=None, repr=False, compare=False)
+
+    def as_png(self) -> bytes:
+        """Return PNG bytes, encoding from `bgr` once if they are not present.
+
+        The encode is cached on the instance, so a recorder that writes the same
+        frame twice does not pay 124 ms twice. Existing `png` bytes are returned
+        untouched — an ADB frame is already encoded and must not be re-encoded.
+        """
+        if self.png:
+            return self.png
+        if self._png_cache is not None:
+            return self._png_cache
+        if self.bgr is None:
+            raise ValueError("frame has no pixels: neither png nor bgr is set")
+        import cv2
+
+        ok, encoded = cv2.imencode(".png", self.bgr,
+                                   [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+        if not ok:
+            raise ValueError("failed to encode frame to PNG")
+        data = encoded.tobytes()
+        self._png_cache = data
+        self.png = data
+        return data
 
     def as_dict(self) -> dict[str, Any]:
         return {

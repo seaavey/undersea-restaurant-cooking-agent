@@ -13,14 +13,13 @@ import threading
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
 
-from core.screen_capture import decode_png, encode_png
+from core.screen_capture import decode_png
 from core.ticket_guard import TicketGuard
 
-FIXTURE = Path(__file__).parent / "fixtures" / "real" / "lobby_01.png"
+FIXTURE = Path(__file__).resolve().parents[1] / "assets" / "fixtures" / "real" / "lobby_01.png"
 
 
 class FakeAdb:
@@ -36,9 +35,7 @@ class FakeAdb:
 
     # adb surface used by TicketGuard
     def screencap_png(self) -> bytes:
-        if not self.lobby_after_kill:
-            return b"not a png"          # no lobby ever: transition frame forever
-        if not self.alive:
+        if not self.alive and not self.lobby_after_kill:
             return b"not a png"          # mimics the post-kill splash screen
         return FIXTURE.read_bytes()
 
@@ -124,7 +121,6 @@ def test_body_finishing_early_still_kills_once():
 
 def test_ticket_read_after_force_stop_waits_for_lobby():
     """Reading right after the kill fails on real devices; wait_for_lobby retries."""
-    adb = FakeAdb(lobby_after_kill=True)
 
     class SlowLobbyAdb(FakeAdb):
         def __init__(self) -> None:
@@ -140,7 +136,8 @@ def test_ticket_read_after_force_stop_waits_for_lobby():
     slow = SlowLobbyAdb()
     guard = TicketGuard(adb=slow)
     reading = guard.wait_for_lobby(timeout=10.0, poll=0.05)
-    assert reading is not None and reading.count == 1
+    # lobby_01.png shows 49 tickets in the top-right HUD balance ('1' on Mulai is only the round cost).
+    assert reading is not None and reading.count == 49
 
 
 def test_wait_for_lobby_times_out_without_lying():
@@ -182,3 +179,103 @@ def test_ticket_guard_kill_must_be_opted_in():
                                  entry_timeout=0.1, await_lobby=0.0)
     assert result.killed is True
     assert adb.kills, "kill_enabled=True must still be able to stop the app"
+
+
+def test_bounded_refused_stop_does_not_claim_killed():
+    adb = FakeAdb(lobby_after_kill=False)
+    guard = TicketGuard(adb=adb, kill_enabled=False)
+    result = guard.start_bounded(lambda deadline: "done", max_seconds=1.0,
+                                 entry_timeout=0.0, await_lobby=0.0)
+    assert result.killed is False
+    assert adb.kills == []
+    assert any("force-stop" in e and "refused" in e for e in result.events)
+
+
+def test_watchdog_refused_stop_does_not_claim_killed():
+    adb = FakeAdb(lobby_after_kill=False)
+    guard = TicketGuard(adb=adb, kill_enabled=False)
+    release = threading.Event()
+    try:
+        result = guard.start_bounded(lambda deadline: release.wait(2.0),
+                                     max_seconds=0.3, entry_timeout=0.0,
+                                     await_lobby=0.0)
+    finally:
+        release.set()
+    assert result.killed is False
+    assert adb.kills == []
+    assert any("watchdog force-stop" in e and "refused" in e for e in result.events)
+
+
+def test_start_passive_refuses_unknown_or_empty_ticket_before_tapping(monkeypatch):
+    from core.ticket_guard import TicketReading
+
+    for reading in (TicketReading(None, 0.0), TicketReading(0, 0.9), None):
+        adb = FakeAdb(lobby_after_kill=False)
+        guard = TicketGuard(adb=adb)
+        guard.read_ticket = lambda reading=reading: reading
+        body_calls = []
+        result = guard.start_passive(lambda deadline: body_calls.append(deadline), max_seconds=1.0)
+        assert result.started is False
+        assert adb.taps == []
+        assert body_calls == []
+
+
+def test_start_passive_refuses_ticket_read_error_before_tapping():
+    adb = FakeAdb(lobby_after_kill=False)
+    guard = TicketGuard(adb=adb)
+    def fail_read():
+        raise RuntimeError("read failed")
+    guard.read_ticket = fail_read
+    result = guard.start_passive(lambda deadline: None, max_seconds=1.0)
+    assert result.started is False
+    assert adb.taps == []
+
+
+def test_start_passive_without_tap_does_not_require_ticket():
+    adb = FakeAdb(lobby_after_kill=True)
+    guard = TicketGuard(adb=adb)
+    def fail_read():
+        raise AssertionError("no ticket read needed when not starting")
+    guard.read_ticket = fail_read
+    result = guard.start_passive(lambda deadline: "observed", max_seconds=0.1, tap_mulai=False)
+    assert result.started is True
+    assert result.body_result == "observed"
+    assert adb.taps == []
+
+
+def test_start_bounded_refuses_unknown_or_empty_ticket_before_tapping():
+    from core.ticket_guard import TicketReading
+
+    for reading in (TicketReading(None, 0.0), TicketReading(0, 0.9), None):
+        adb = FakeAdb(lobby_after_kill=False)
+        guard = TicketGuard(adb=adb, kill_enabled=True)
+        guard.read_ticket = lambda reading=reading: reading
+        result = guard.start_bounded(lambda deadline: None, max_seconds=1.0)
+        assert result.started is False
+        assert adb.taps == []
+
+
+def test_start_bounded_refuses_ticket_read_error_before_tapping():
+    adb = FakeAdb(lobby_after_kill=False)
+    guard = TicketGuard(adb=adb, kill_enabled=True)
+    def fail_read():
+        raise RuntimeError("read failed")
+    guard.read_ticket = fail_read
+    result = guard.start_bounded(lambda deadline: None, max_seconds=1.0)
+    assert result.started is False
+    assert adb.taps == []
+
+
+def test_failed_force_stop_is_not_reported_as_killed():
+    class BrokenStop(FakeAdb):
+        def shell(self, *args):
+            if args[:2] == ("am", "force-stop"):
+                raise RuntimeError("adb shell unavailable")
+            return super().shell(*args)
+
+    guard = TicketGuard(adb=BrokenStop(lobby_after_kill=False), kill_enabled=True)
+    result = guard.start_bounded(lambda deadline: "done", max_seconds=1.0,
+                                 entry_timeout=0.0, await_lobby=0.0)
+    assert result.killed is False
+    assert any("force-stop" in e and "failed" in e for e in result.events)
+

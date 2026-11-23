@@ -33,7 +33,7 @@ import cv2
 
 from core.config import load_config
 from core.layout_profile import ROI_NAMES, LayoutProfile
-from core.screen_capture import decode_png, encode_png, image_size
+from core.screen_capture import decode_png
 from core.types import Box
 
 
@@ -204,7 +204,6 @@ def main(argv: list[str] | None = None) -> int:
     win = "mlbb-cooking calibrate"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     cv2.setMouseCallback(win, harvest.on_mouse)
-    idx = 0
     while True:
         cv2.imshow(win, harvest.render())
         key = cv2.waitKey(30) & 0xFF

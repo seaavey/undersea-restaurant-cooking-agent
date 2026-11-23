@@ -1,0 +1,89 @@
+# Research-only shop and upgrades: never auto-purchase or assume current account level.
+schema_version: 1
+event: mlbb_undersea_restaurant
+edition: "2026"
+runtime_use: research_only
+researched_at: "2026-11-22"
+provenance_policy:
+  guide_2025: previous-year reference; prices and effects not necessarily current
+  guide_2026: current-year public walkthrough; account-specific levels remain unverified
+  local_screenshot: necessary to confirm available upgrade, level, price and current inventory
+  unknown: do not infer
+customer_upgrade:
+  reported:
+    - level: 0
+      max_concurrent_customers: 1
+      source: guide_2025
+      local_verified: false
+    - level: 1
+      max_concurrent_customers: 2
+      source: guide_2025
+      local_verified: false
+    - level: 2
+      max_concurrent_customers: 3
+      source: guide_2025
+      local_verified: false
+    - level: 3
+      max_concurrent_customers: 3
+      patience_bonus_seconds: 3
+      source: guide_2025
+      local_verified: false
+  note: "Levels describe TOTAL customer capacity; LV1 +1 and LV2 +2 are relative to starting capacity, not additive."
+  prices: unknown
+  price_discrepancy: "2025 shop screenshot prices must not override reported 2026 LV1 free promotion; verify current shop visually."
+time_upgrade:
+  reported_levels:
+    - {level: 1, session_seconds: 60}
+    - {level: 2, session_seconds: 90}
+    - {level: 3, session_seconds: 120}
+  source: guide_2025
+  current_account_verified: false
+  initial_seconds: unknown
+decoration_upgrade:
+  reported_income_bonus_pct_by_level:
+    1: 5
+    2: 8
+    3: 12
+  source: guide_2025
+  local_verified: false
+speed_upgrade:
+  reported:
+    - {level: 1, target: burger, delta_seconds: -1}
+    - {level: 2, target: pizza, delta_seconds: -1}
+    - {level: 3, target: all_food, delta_seconds: -1}
+  source: guide_2025
+  local_verified: false
+station_capacity:
+  oven:
+    reported_upgradeable_slots: [1, 2, 3]
+    source: guide_2026
+    local_verified: false
+  fryer:
+    reported_baskets: 2
+    source: guide_2026
+    local_verified: false
+  grill:
+    reported_positions: 4
+    source: guide_2026
+    local_verified: false
+unlock_food:
+  reported: true
+  source: guide_2026
+  exact_costs: unknown
+marketing:
+  reported_temporary_buffs: true
+  reported_refresh_cost_food_coins: 50
+  source: guide_2026
+  local_verified: false
+safety:
+  - Never click buy, purchase, upgrade, spend, refresh or confirm automatically.
+  - Never infer purchased levels from rendered shop labels alone.
+  - Never consume event tickets just to gather shop data.
+  - Detect shop safely in passive screenshot mode.
+  - Record current account's unlocked foods, active levels and open slots separately.
+required_local_evidence:
+  - screenshot_of_entire_shop_at_current_upgrade_levels
+  - screenshot_of_customer_upgrade_tab
+  - screenshot_of_time_decoration_speed_tabs
+  - screenshot_of_food_unlock_and_oven_slots
+  - screenshot_of_market_promotion_details

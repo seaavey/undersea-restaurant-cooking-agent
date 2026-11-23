@@ -32,22 +32,63 @@ from .screen_capture import decode_png
 from .types import Box, Point
 
 DEFAULT_BUTTON = Box(1257, 602, 276, 92)      # measured on the lobby screenshot
+HUD_BASE_SIZE = (1612, 720)
+HUD_ICON_SEARCH = Box(1320, 0, 90, 70)
+HUD_ICON_BOX = Box(1338, 10, 42, 46)
+HUD_DIGITS_BOX = Box(1378, 20, 67, 26)
+HUD_ICON_THRESHOLD = 0.85
+HUD_ICON_MIN_BRIGHTNESS = 75.0
+HUD_DIGIT_THRESHOLD = 0.70
+HUD_DIGITS_DIR = Path(__file__).resolve().parents[1] / "assets" / "templates" / "hud_digits"
+
+# Round cost drawn ON the Mulai button (ticket icon + digit), measured on a live
+# entry frame (1612x720, 2026-11-23). The top-right HUD shows a *different*
+# balance on this device (read 43 while the button said 1), so the button digit
+# -- not the HUD -- is what decides whether a round is affordable.
+COST_DIGIT_SEARCH = Box(1452, 632, 34, 32)
+COST_DIGIT_V_MAX = 180          # digit measured V~193; button fill V~238
+COST_DIGIT_MIN_AREA = 20
+COST_DIGIT_MAX_W = 24
+COST_DIGIT_MAX_H = 30
+COST_DIGIT_MIN_CONF = 0.70
+LEGACY_DIGITS_DIR = Path(__file__).resolve().parents[1] / "assets" / "templates" / "digits"
 
 
 @dataclass
 class TicketReading:
+    """A ticket measurement.
+
+    `count` is a *balance*: how many rounds the player can still afford. It is
+    what a spending decision compares against a price. A reading that carries
+    only a price must leave `count` as None, otherwise a `count > 0` gate check
+    silently authorises the tap using the price against itself (observed
+    failure mode: price 5 with balance 1 would pass).
+
+    `round_cost` is the price of one round, read off the Mulai button.
+    """
+
     count: int | None
     confidence: float
     digit_box: Box | None = None
     raw_digit: bytes | None = None
+    source: str = "unknown"
+    round_cost: int | None = None
 
     @property
     def known(self) -> bool:
         return self.count is not None and self.confidence >= 0.5
 
+    @property
+    def affordable(self) -> bool | None:
+        """True/False only when both the balance and the price are known."""
+        if self.count is None or self.round_cost is None:
+            return None
+        return self.count - self.round_cost >= 0
+
     def as_dict(self) -> dict[str, Any]:
         return {"count": self.count, "confidence": round(self.confidence, 3),
-                "digit_box": self.digit_box.as_dict() if self.digit_box else None}
+                "digit_box": self.digit_box.as_dict() if self.digit_box else None,
+                "source": self.source, "round_cost": self.round_cost}
 
 
 @dataclass
@@ -117,56 +158,249 @@ class TicketGuard:
                            timeout=20, check=False)
 
     # --------------------------------------------------------------- tickets
-    def read_ticket(self) -> TicketReading:
-        """Read the digit next to the ticket icon on the Mulai button.
+    @classmethod
+    def read_ticket_from_image(cls, img: np.ndarray | None,
+                               hud_dir: Path | None = None) -> TicketReading:
+        """Read the multi-digit ticket balance from the top-right HUD.
 
-        Returns `TicketReading(None, 0.0)` (never raises) when the button region
-        is not on screen: the lobby is rendered landscape, so on the launcher,
-        a portrait frame, or a transition screen the crop is empty and there is
-        simply no ticket to read.
+        Gated by the top-right ticket icon correlation AND un-dimmed brightness
+        so modal overlays (e.g. friend-invite popups that dim the entry page)
+        and non-entry screens return ``TicketReading(None, 0.0)`` fail-closed.
+        """
+        if img is None or img.ndim < 2:
+            return TicketReading(None, 0.0, source="none")
+        h_img, w_img = img.shape[:2]
+        if w_img <= h_img or w_img < 320 or h_img < 200:
+            return TicketReading(None, 0.0, source="none")
+
+        lib_dir = Path(hud_dir) if hud_dir is not None else HUD_DIGITS_DIR
+        icon_path = lib_dir / "ticket_icon.png"
+        icon_tpl = cv2.imread(str(icon_path), cv2.IMREAD_GRAYSCALE)
+        if icon_tpl is None:
+            return TicketReading(None, 0.0, source="missing_template")
+
+        sx = w_img / float(HUD_BASE_SIZE[0])
+        sy = h_img / float(HUD_BASE_SIZE[1])
+
+        def _scale(box: Box) -> Box:
+            return Box(
+                int(round(box.x * sx)),
+                int(round(box.y * sy)),
+                max(1, int(round(box.w * sx))),
+                max(1, int(round(box.h * sy))),
+            ).clip(w_img, h_img)
+
+        if w_img != HUD_BASE_SIZE[0] or h_img != HUD_BASE_SIZE[1]:
+            tw = max(4, int(round(icon_tpl.shape[1] * sx)))
+            th = max(4, int(round(icon_tpl.shape[0] * sy)))
+            icon_tpl = cv2.resize(icon_tpl, (tw, th), interpolation=cv2.INTER_AREA)
+
+        search_box = _scale(HUD_ICON_SEARCH)
+        if search_box.w < icon_tpl.shape[1] or search_box.h < icon_tpl.shape[0]:
+            return TicketReading(None, 0.0, source="none")
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        search_gray = gray[search_box.y:search_box.y2, search_box.x:search_box.x2]
+        res = cv2.matchTemplate(search_gray, icon_tpl, cv2.TM_CCOEFF_NORMED)
+        _, icon_score, _, max_loc = cv2.minMaxLoc(res)
+        if float(icon_score) < HUD_ICON_THRESHOLD:
+            return TicketReading(None, 0.0, source="none")
+
+        ix, iy = max_loc
+        ih, iw = icon_tpl.shape[:2]
+        patch_mean = float(search_gray[iy:iy + ih, ix:ix + iw].mean())
+        if patch_mean < HUD_ICON_MIN_BRIGHTNESS:
+            return TicketReading(None, 0.0, source="dimmed")
+
+        digits_box = _scale(HUD_DIGITS_BOX)
+        if digits_box.is_empty():
+            return TicketReading(None, 0.0, source="none")
+
+        zone_gray = gray[digits_box.y:digits_box.y2, digits_box.x:digits_box.x2]
+        bright = (zone_gray > 180).astype(np.uint8) * 255
+        n, _, stats, _ = cv2.connectedComponentsWithStats(bright, 8)
+        min_w = max(2, int(round(3 * sx)))
+        max_w = max(min_w + 1, int(round(16 * sx)))
+        min_h = max(6, int(round(10 * sy)))
+        max_h = max(min_h + 1, int(round(22 * sy)))
+        min_area = max(8, int(round(15 * sx * sy)))
+
+        comps: list[tuple[int, int, int, int]] = []
+        for i in range(1, n):
+            cx, cy, cw, ch, area = (int(v) for v in stats[i])
+            if min_w <= cw <= max_w and min_h <= ch <= max_h and area >= min_area:
+                comps.append((cx, cy, cw, ch))
+            elif cw > max_w and min_h <= ch <= max_h and area >= min_area:
+                sub = zone_gray[cy:cy + ch, cx:cx + cw]
+                for thr in (195, 205, 215):
+                    sn, _, sstats, _ = cv2.connectedComponentsWithStats(
+                        (sub > thr).astype(np.uint8) * 255, 8
+                    )
+                    sub_comps: list[tuple[int, int, int, int]] = []
+                    for j in range(1, sn):
+                        scx, scy, scw, sch, sarea = (int(v) for v in sstats[j])
+                        if min_w <= scw <= max_w and min_h <= sch <= max_h and sarea >= min_area:
+                            sub_comps.append((cx + scx, cy + scy, scw, sch))
+                    if len(sub_comps) >= 2:
+                        comps.extend(sub_comps)
+                        break
+        if not comps:
+            return TicketReading(None, 0.0, source="none")
+        comps.sort(key=lambda c: c[0])
+
+        digit_tpls: dict[str, np.ndarray] = {}
+        for d in "0123456789":
+            tpl = cv2.imread(str(lib_dir / f"{d}.png"), cv2.IMREAD_GRAYSCALE)
+            if tpl is None:
+                return TicketReading(None, 0.0, source="missing_template")
+            digit_tpls[d] = cv2.resize(tpl, (24, 36), interpolation=cv2.INTER_CUBIC)
+
+        pad_x = max(1, int(round(2 * sx)))
+        pad_y = max(1, int(round(2 * sy)))
+        digits_chars: list[str] = []
+        scores: list[float] = []
+        boxes: list[Box] = []
+        for cx, cy, cw, ch in comps:
+            fx, fy = digits_box.x + cx, digits_box.y + cy
+            boxes.append(Box(fx, fy, cw, ch))
+            x0, y0 = max(0, fx - pad_x), max(0, fy - pad_y)
+            x1, y1 = min(w_img, fx + cw + pad_x), min(h_img, fy + ch + pad_y)
+            glyph = cv2.resize(gray[y0:y1, x0:x1], (24, 36), interpolation=cv2.INTER_CUBIC)
+            best_d = ""
+            best_s = -1.0
+            for d, tpl in digit_tpls.items():
+                score = float(cv2.matchTemplate(glyph, tpl, cv2.TM_CCOEFF_NORMED)[0, 0])
+                if score > best_s:
+                    best_s = score
+                    best_d = d
+            digits_chars.append(best_d)
+            scores.append(best_s)
+
+        union_box = Box.bounding(boxes)
+        min_conf = float(min(scores))
+        ok, buf = cv2.imencode(".png", img[union_box.y:union_box.y2, union_box.x:union_box.x2])
+        raw_bytes = buf.tobytes() if ok else None
+        if min_conf < HUD_DIGIT_THRESHOLD:
+            return TicketReading(None, min_conf, digit_box=union_box, raw_digit=raw_bytes,
+                                 source="low_conf")
+
+        return TicketReading(
+            count=int("".join(digits_chars)),
+            confidence=min_conf,
+            digit_box=union_box,
+            raw_digit=raw_bytes,
+            source="hud_balance",
+            round_cost=1,
+        )
+
+    @classmethod
+    def read_round_cost_from_image(cls, img: np.ndarray | None) -> TicketReading:
+        """Read the ticket cost drawn on the Mulai button.
+
+        The button carries a ticket icon plus a single digit; that digit is the
+        price of one round. The top-right HUD shows a different counter on this
+        device, so the two numbers disagree (observed: HUD 43, button 1) and only
+        this one may authorise spending a ticket. Fail-closed: any ambiguity
+        returns ``TicketReading(None, ...)`` with a ``source`` naming the reason.
+        """
+        if img is None or img.ndim < 2:
+            return TicketReading(None, 0.0, source="none")
+        h_img, w_img = img.shape[:2]
+        if w_img <= h_img:
+            return TicketReading(None, 0.0, source="none")
+
+        sx = w_img / float(HUD_BASE_SIZE[0])
+        sy = h_img / float(HUD_BASE_SIZE[1])
+        box = Box(int(round(COST_DIGIT_SEARCH.x * sx)), int(round(COST_DIGIT_SEARCH.y * sy)),
+                  max(1, int(round(COST_DIGIT_SEARCH.w * sx))),
+                  max(1, int(round(COST_DIGIT_SEARCH.h * sy)))).clip(w_img, h_img)
+        if box.is_empty():
+            return TicketReading(None, 0.0, source="none")
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        zone = gray[box.y:box.y2, box.x:box.x2]
+        # The digit is darker than the bright button fill; nothing else in the
+        # window is that dark, so the components are the digit's pixels.
+        mask = (zone < COST_DIGIT_V_MAX).astype(np.uint8) * 255
+        n, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+
+        cands: list[tuple[int, int, int, int]] = []
+        for i in range(1, n):
+            cx, cy, cw, ch, area = (int(v) for v in stats[i])
+            if area < COST_DIGIT_MIN_AREA:
+                continue
+            if cw > COST_DIGIT_MAX_W or ch > COST_DIGIT_MAX_H:
+                continue
+            if ch < cw:          # a digit is taller than it is wide at this scale
+                continue
+            cands.append((cx, cy, cw, ch))
+        if len(cands) != 1:
+            return TicketReading(None, 0.0, source="cost_digit_ambiguous")
+        cx, cy, cw, ch = cands[0]
+
+        fx, fy = box.x + cx, box.y + cy
+        pad = 3
+        crop = img[max(0, fy - pad):min(h_img, fy + ch + pad),
+                   max(0, fx - pad):min(w_img, fx + cw + pad)]
+        label, conf = cls._identify_digit_static(crop)
+        ok, buf = cv2.imencode(".png", crop)
+        raw = buf.tobytes() if ok else None
+        digit_box = Box(fx, fy, cw, ch)
+        if label is None or conf < COST_DIGIT_MIN_CONF:
+            return TicketReading(None, conf, digit_box=digit_box, raw_digit=raw,
+                                 source="cost_digit_unreadable")
+        # Only recognized labels may become an integer; an unknown glyph is not 0.
+        value = int("".join(ch for ch in str(label) if ch.isdigit()) or "x") \
+            if any(ch.isdigit() for ch in str(label)) else None
+        if value is None:
+            return TicketReading(None, conf, digit_box=digit_box, raw_digit=raw,
+                                 source="cost_digit_unreadable")
+        return TicketReading(count=None, confidence=conf, digit_box=digit_box,
+                             raw_digit=raw, source="mulai_button", round_cost=value)
+
+    def read_entry_affordable(self) -> TicketReading:
+        """Balance and round price for an entry decision, both from the entry frame.
+
+        The HUD balance and the Mulai button price are two different numbers on
+        this device (observed: HUD 43, button 1). A spending decision needs both:
+        the price alone cannot say whether the player can afford it, and the
+        balance alone does not say what a round costs. Returns a reading whose
+        `count` stays None unless the balance was actually read, so a
+        `count > 0` check can never pass on a price.
         """
         img = decode_png(self._screencap())
-        b = self.button_box
-        h_img, w_img = img.shape[:2]
-        if b.x2 > w_img or b.y2 > h_img:
-            return TicketReading(None, 0.0)
-        zone = img[b.y:b.y2, b.x + int(b.w * 0.60):b.x2]
-        if zone.size == 0:
-            return TicketReading(None, 0.0)
-        hsv = cv2.cvtColor(zone, cv2.COLOR_BGR2HSV)
-        # Measured: digit pixels are dark ORANGE-BROWN (V 113-175, S 180-255);
-        # the button face is V>200 and the icon's white highlight is S<80.
-        # Two masks because a lit digit can exceed the V cutoff; the icon is
-        # rejected afterwards by size + colour of its fill.
-        dark = (hsv[:, :, 2] < 150) & (hsv[:, :, 1] >= 140)
-        warm = (hsv[:, :, 2] < 200) & (hsv[:, :, 0] < 30) & (hsv[:, :, 1] >= 120)
-        mask = (dark | warm).astype(np.uint8) * 255
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
-        n, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
-        cands = []
-        for i in range(1, n):
-            x, y, w, h, area = (int(v) for v in stats[i])
-            if not (3 <= w <= 30 and 8 <= h <= 40 and area >= 12):
-                continue
-            if h > zone.shape[0] * 0.8:
-                continue
-            cands.append((x, y, w, h, area))
-        if not cands:
-            return TicketReading(None, 0.0)
-        cands.sort(key=lambda c: c[0])
-        x, y, w, h, area = cands[-1]
-        pad = 4
-        y0, x0 = max(0, y - pad), max(0, x - pad)
-        digit = zone[y0:min(zone.shape[0], y + h + pad), x0:min(zone.shape[1], x + w + pad)]
-        ok, buf = cv2.imencode(".png", digit)
-        reading = TicketReading(None, 0.3,
-                                digit_box=Box(b.x + int(b.w * 0.60) + x, b.y + y, w, h),
-                                raw_digit=buf.tobytes() if ok else None)
-        name, conf = self._identify_digit(digit)
-        if name is not None:
-            reading.count = int(name)
-            reading.confidence = conf
-        return reading
+        balance = self.read_ticket_from_image(img)
+        cost = self.read_round_cost_from_image(img)
+        cost_value = cost.round_cost
+        if cost_value is None:
+            return TicketReading(None, cost.confidence, digit_box=cost.digit_box,
+                                 raw_digit=cost.raw_digit,
+                                 source=f"round_cost_unreadable:{cost.source}")
+        if balance.count is None:
+            return TicketReading(None, min(balance.confidence, cost.confidence),
+                                 digit_box=balance.digit_box,
+                                 raw_digit=balance.raw_digit,
+                                 source=f"balance_unreadable:{balance.source}",
+                                 round_cost=cost_value)
+        return TicketReading(count=balance.count,
+                             confidence=min(balance.confidence, cost.confidence),
+                             digit_box=balance.digit_box,
+                             raw_digit=balance.raw_digit,
+                             source=f"hud_balance+{cost.source}",
+                             round_cost=cost_value)
+
+    def read_round_cost(self) -> TicketReading:
+        """Read the Mulai button's round cost from the current device frame."""
+        return self.read_round_cost_from_image(decode_png(self._screencap()))
+
+    def read_ticket(self) -> TicketReading:
+        """Read the top-right HUD ticket balance from the current device frame.
+
+        Returns ``TicketReading(None, 0.0)`` when the Undersea entry HUD is not
+        on screen (launcher, portrait frame, transition, or dimmed modal).
+        """
+        img = decode_png(self._screencap())
+        return self.read_ticket_from_image(img)
 
     @staticmethod
     def _digit_masks(img: np.ndarray) -> list[np.ndarray]:
@@ -176,6 +410,36 @@ class TicketGuard:
             m = ((hsv[:, :, 2] < v_max) & (hsv[:, :, 1] >= 140)).astype(np.uint8)
             out.append(cv2.resize(m * 255, (32, 48), interpolation=cv2.INTER_AREA))
         return out
+
+    @staticmethod
+    def _identify_digit_static(crop: np.ndarray) -> tuple[str | None, float]:
+        """Compare a digit crop to assets/templates/digits/* via binary masks.
+
+        Static so the cost reader can be a classmethod. Labels come from the
+        sidecar ``name`` when present, but a ``digit_1`` style name is reduced to
+        the digit itself -- the caller needs a number, not a filename.
+        """
+        if not LEGACY_DIGITS_DIR.exists():
+            return None, 0.0
+        probe = TicketGuard._digit_masks(crop)
+        best: tuple[str | None, float] = (None, 0.0)
+        for png in sorted(LEGACY_DIGITS_DIR.glob("*.png")):
+            sidecar = png.with_suffix(".json")
+            label = png.stem
+            if sidecar.exists():
+                try:
+                    label = json.loads(sidecar.read_text()).get("name", label)
+                except (OSError, ValueError):
+                    pass
+            label = str(label).rsplit("_", 1)[-1] if str(label).startswith("digit_") else str(label)
+            tpl_img = cv2.imread(str(png), cv2.IMREAD_COLOR)
+            if tpl_img is None:
+                continue
+            ref = TicketGuard._digit_masks(tpl_img)
+            score = max(float(np.mean(a == r)) for a in probe for r in ref)
+            if score > best[1]:
+                best = (label, score)
+        return best
 
     def _identify_digit(self, crop: np.ndarray) -> tuple[str | None, float]:
         """Compare the digit to assets/templates/digits/* via binary masks.
@@ -285,10 +549,19 @@ class TicketGuard:
         """
         events: list[str] = []
         before = None
-        try:
-            before = self.read_ticket()
-        except Exception as exc:  # noqa: BLE001
-            events.append(f"ticket read before failed: {exc}")
+        if tap_mulai:
+            try:
+                before = self.read_ticket()
+            except Exception as exc:  # noqa: BLE001
+                events.append(f"ticket read before failed: {exc}")
+                return BoundedSession(started=False, killed=False, session_seconds=0.0,
+                                      body_seconds=0.0, detail="ticket precheck failed; no tap",
+                                      events=events)
+            if before is None or not before.known or before.count is None or before.count <= 0:
+                events.append("ticket precheck refused: count unknown or zero; no tap")
+                return BoundedSession(started=False, killed=False, session_seconds=0.0,
+                                      body_seconds=0.0, ticket_before=before,
+                                      detail="ticket precheck refused; no tap", events=events)
         t_tap = time.monotonic()
         if tap_mulai:
             point = self.entry_point()
@@ -333,7 +606,7 @@ class TicketGuard:
     def start_bounded(self, body: Callable[..., Any], max_seconds: float = 23.0,
                       entry_timeout: float = 6.0,
                       await_lobby: float = 0.0) -> BoundedSession:
-        """Tap Mulai, run `body(deadline=monotonic_deadline)`, then force-stop.
+        """Tap Mulai, run `body(deadline=monotonic_deadline)`, then attempt a permitted stop.
 
         `max_seconds` is a hard wall-clock budget measured from the tap and it
         is enforced twice:
@@ -361,6 +634,14 @@ class TicketGuard:
             self.log(f"ticket precheck {time.monotonic() - t_read0:.2f}s (outside the budget)")
         except Exception as exc:  # noqa: BLE001
             events.append(f"ticket read before failed: {exc}")
+            return BoundedSession(started=False, killed=False, session_seconds=0.0,
+                                  body_seconds=0.0, detail="ticket precheck failed; no tap",
+                                  events=events)
+        if before is None or not before.known or before.count is None or before.count <= 0:
+            events.append("ticket precheck refused: count unknown or zero; no tap")
+            return BoundedSession(started=False, killed=False, session_seconds=0.0,
+                                  body_seconds=0.0, ticket_before=before,
+                                  detail="ticket precheck refused; no tap", events=events)
         t_tap = time.monotonic()
         deadline = t_tap + float(max_seconds)
         point = self.entry_point()
@@ -383,14 +664,22 @@ class TicketGuard:
         killed = False
         watchdog_fired = False
 
+        def _attempt_stop(reason: str) -> None:
+            nonlocal killed
+            try:
+                killed = self.force_stop()
+            except Exception as exc:  # the status must never claim an unsuccessful stop
+                events.append(f"{reason} failed: {exc}")
+            else:
+                events.append(f"{reason}: {'command sent' if killed else 'refused'}")
+
         def _watchdog() -> None:
             nonlocal watchdog_fired
             if self._stop_event.wait(max(0.0, deadline - time.monotonic())):
                 return                  # body finished, nothing to kill
             watchdog_fired = True
-            events.append(f"watchdog force-stop at {time.monotonic() - t_tap:.1f}s")
-            self.log(f"watchdog: body still running at {max_seconds}s - killing")
-            self.force_stop()
+            self.log(f"watchdog: body still running at {max_seconds}s - requesting stop")
+            _attempt_stop(f"watchdog force-stop at {time.monotonic() - t_tap:.1f}s")
 
         # One event shared by the watchdog and the worker teardown. Creating a
         # fresh one here also means a reused guard cannot carry a stale "done".
@@ -411,16 +700,17 @@ class TicketGuard:
         worker.start()
         worker.join(timeout=max(0.1, deadline - time.monotonic()))
         body_seconds = time.monotonic() - t_body
-        if worker.is_alive():
+        hung = worker.is_alive()
+        if hung:
             events.append("body still running at deadline; abandoned")
             self.log("body exceeded the budget - killing the app under it")
-        # Whatever happened in the body, the app dies. This is the ticket rule.
-        self._stop_event.set()          # tells the watchdog the body finished
+        # Stop is best-effort and subject to the explicit kill policy. A hung
+        # body must not tell the watchdog to stand down.
+        if not hung:
+            self._stop_event.set()      # body finished on its own
         watchdog.join(timeout=25)
         if not watchdog_fired:
-            self.force_stop()
-            events.append(f"force-stop after {body_seconds:.1f}s of body work")
-        killed = True
+            _attempt_stop(f"force-stop after {body_seconds:.1f}s of body work")
         body_result = body_box.get("result")
         body_error = body_box.get("error")
         if body_error is not None:

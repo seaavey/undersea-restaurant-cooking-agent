@@ -17,6 +17,10 @@ __pycache__/
 logs/
 *.mp4
 *.raw
+# Benchmark output is regenerable and machine-specific: keep it out of git.
+# `logs/` is already fully ignored (benchmarks are normally written there).
+benchmarks/*.json
+bench-*.json
 
 # Editor / OS
 .vscode/

@@ -1,8 +1,6 @@
-import time
-
 import pytest
 
-from core.config import DEFAULT_CONFIG, load_config, load_env_file
+from core.config import load_config, load_env_file
 from core.layout_profile import LayoutProfile, ROI_NAMES
 from core.types import Box, Detection, FrameRecord, Point
 from core.timing import RateLimiter, hash_bytes

@@ -2,7 +2,7 @@
 #
 # Provenance, not guesses:
 #   * base size + coordinates come from untouched `adb exec-out screencap`
-#     frames stored in assets/reference/real_session/ and tests/fixtures/real/
+#     frames stored in assets/reference/real_session/ and assets/fixtures/real/
 #   * deadline meter geometry was measured on 4x/14x zooms of frame 006 and
 #     verified to drain monotonically 0.95 -> 0.72 -> 0.49 -> 0.25 across four
 #     consecutive frames (tests/test_real_frames.py)
@@ -18,16 +18,19 @@ base_height: 720
 orientation: landscape
 notes: "Deadline meter calibrated from real frames. Interaction points still uncalibrated."
 rois:
+  # Productive band measured on real 1612x720 frames (rec-20261122-122153 /
+  # -122739): order cards span x=686..1236, icons sit at y=133..241. Older
+  # values started at x=890 and clipped the leftmost customer's card.
   orders:
-    x: 890
-    y: 60
-    w: 370
-    h: 280
+    x: 660
+    y: 90
+    w: 600
+    h: 190
   customers:
     x: 470
     y: 80
-    w: 1200
-    h: 260
+    w: 860
+    h: 230
   # top-centre countdown banner (clock icon + green/dark bar + digits)
   timer:
     x: 615
@@ -35,16 +38,52 @@ rois:
     w: 365
     h: 70
 anchors:
-  # green deadline meter inside the rightmost order card; the left card's meter
-  # sits at x=921..931, same y range (per-card x differs, y does not)
+  # green deadline meter inside the rightmost order card; the left/mid card meters
+  # sit at x=673..684 and x=921..931, same y range (per-card x differs, y does not)
   deadline:
     x: 1162
     y: 110
     w: 11
     h: 169
+  deadline:slot_0:
+    x: 673
+    y: 110
+    w: 11
+    h: 169
+  deadline:slot_1:
+    x: 921
+    y: 110
+    w: 11
+    h: 169
+  deadline:slot_2:
+    x: 1162
+    y: 110
+    w: 11
+    h: 169
+  # customer drop targets measured across 36 real serve drags in demo-manual-20261122.mp4
+  serve_drop:slot_0:
+    x: 590
+    y: 230
+    w: 22
+    h: 22
+  serve_drop:slot_1:
+    x: 840
+    y: 225
+    w: 22
+    h: 22
+  serve_drop:slot_2:
+    x: 1068
+    y: 228
+    w: 22
+    h: 22
   progress:bar_upper:
     x: 689
     y: 15
     w: 251
     h: 28
-forbidden: []
+forbidden:
+  # Top-right HUD '+' top-up buttons measured on play09_state.png (1612x720).
+  # Verified zero overlap with popup close controls ((1410,59) and (1360,90)).
+  - {x: 1165, y: 17, w: 34, h: 33}   # coins '+'
+  - {x: 1303, y: 16, w: 33, h: 34}   # cash '+'
+  - {x: 1445, y: 16, w: 34, h: 33}   # ticket '+'

@@ -1,0 +1,15 @@
+{
+  "name": "ui:leaderboard",
+  "source_image": "manager.png",
+  "source_box": {
+    "x": 420,
+    "y": 92,
+    "w": 150,
+    "h": 30
+  },
+  "threshold": 0.98,
+  "scales": [
+    1.0
+  ],
+  "max_instances": 1
+}
