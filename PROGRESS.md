@@ -1,5 +1,10 @@
 # PROGRESS.md — GameNavigator (end-to-end MLBB → Restoran Bawah Laut)
 
+Catatan ini merekam milestone navigasi 22 November. Putaran terbatas berikutnya
+menghasilkan 40 dan 45 item menurut panel hasil game. Lihat
+[laporan perangkat v2](docs/performance/gameplay-reliability-v2.md) dan
+[laporan v3 offline](docs/performance/gameplay-reliability-v3.md).
+
 Status ditulis: 22 Nov 2026, ~18:30 WIB. Branch: `impl/undersea-agent-core`.
 **Tidak ada commit, push, atau merge.** Device: itel P661N `10608373C6104128`.
 Saat file ini ditulis HP **sudah dilepas dari ADB** (user ambil untuk main),

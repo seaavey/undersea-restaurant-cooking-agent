@@ -38,8 +38,8 @@ instruction in the current session.
    must stay enforced.
 5. **Ask before anything that costs a ticket** — a live session, a recording
    that requires entering the minigame, an autoplay attempt.
-6. **Do not merge PRs, do not push to `main`.** Work on
-   `impl/undersea-agent-core`; PR #2 is for review.
+6. **Do not merge PRs or push to `main`.** Use an authorized feature branch.
+   PR #2 was merged on 2026-11-23.
 7. **Never read, print, or commit secrets.** `.env` and `.env.*` are gitignored;
    keep it that way.
 
@@ -66,7 +66,7 @@ Both are deliberate. Do not "fix" them.
 
 ```bash
 cd ~/Projects/mlbb-cooking-agent
-.venv/bin/python -m pytest -q        # baseline: 232 passed, 1 skipped
+.venv/bin/python -m pytest -q
 .venv/bin/python main.py doctor
 ```
 
@@ -153,15 +153,13 @@ fix(safety): require confirmed entry and calibrated tap bounds
 
 ---
 
-## What to build next (in order)
+## Current evidence and remaining work
 
-1. Prove `product:*` — a template for the cooked item appearing where food is
-   lifted. This is the only thing that can make fryer `ready` real.
-2. Oven state — needs one session where the oven is loaded _after_ recording
-   starts, so an entry/exit transition gets captured.
-3. One validated recipe from a manual demonstration (`validated: true`), which
-   is what unblocks the scheduler.
-4. Only then a single bounded live cooking attempt, with the user's approval.
+The November 23 bounded runs and the offline v3 work are documented in
+`docs/performance/`. Their results describe the tested revisions. Use the
+current tests and logs when making claims about a newer revision. Preserve
+the restrictions above for any live work.
 
-Grill and soda dispenser stay `uncalibrated` until a camera view exists without
-clipping or occlusion. Do not extrapolate their boxes.
+The next evidence gap is independent delivery and expiration proof. Grill and
+dispenser behavior beyond the recorded calibration remains unverified. Do not
+extrapolate coordinates, states, or timing from adjacent stations.

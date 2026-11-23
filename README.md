@@ -2,9 +2,11 @@
 
 Research-backed Python/ADB + OpenCV prototype for the MLBB × SpongeBob minigame.
 
-**Status: research and detection prototype — not a working autonomous cooking
-bot.** The suite currently reports 415 passing and 29 skipped tests, but the
-full cooking flow has not been verified on a live round.
+**Status.** Bounded autonomous rounds ran on the itel P661N on November 23.
+The game results panel reported 40 items in the first completed round and 45 in
+the second. Unattended gameplay and the current crash recovery changes remain
+unverified on hardware. See the [v2 device report](docs/performance/gameplay-reliability-v2.md)
+and [v3 offline report](docs/performance/gameplay-reliability-v3.md).
 
 ## Current capabilities
 
@@ -48,17 +50,18 @@ Note: this device streams **1600x720**, not 1612x720 (MediaCodec aligns width to
 sed -i 's/^  backend: adb/  backend: scrcpy/' config.yaml
 ```
 
-## Not ready yet
+## Evidence and limits
 
-- Station templates and calibrated gesture endpoints are missing.
-- There is no locally validated recipe.
-- Serving is likely drag-to-customer, but no verified manual demonstration is
-  recorded.
-- ADB capture is the measured ceiling: 0.49–0.57 s/frame raw, 0.85–1.00 s/frame
-  PNG (historical, not re-measured this run). The scrcpy provider exists to
-  attack that number but has not been measured on the device yet.
-- `JevClient` and `DecisionEngine` require provider contract and candidate-ID
-  tests.
+- The repository contains six validated recipes and calibrated endpoints for
+  the recorded layout. Other layouts and unsupported station states need
+  their own evidence.
+- Semantic checks classify a matching card count decrease as probable
+  delivery. The results-panel total remains a separate game-reported metric.
+- Jev candidate IDs are tested offline. Provider behavior depends on the
+  configured service and current session.
+- Uncertain ticket gestures and damaged journal records block live input.
+  Dry-run remains available for observation and investigation. Keep the
+  configured log directory across restarts.
 
 ## Research
 
@@ -80,8 +83,7 @@ python main.py doctor
 ```
 
 For controlled observation, use `python main.py record --seconds 60` after
-connecting and authorizing the device. The default run uses dry-run mode; keep
-this setting until a recipe and gestures are validated.
+connecting and authorizing the device. The default run uses dry-run mode. Live gestures and ticket use require authorization.
 
 ## Tests
 

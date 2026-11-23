@@ -183,3 +183,23 @@ No commit or push. Modified/new paths include `core/round_clock.py`,
 `tests/test_state_machine_integration.py`,
 `tests/test_gameplay_pipeline_tahap2b.py`, and this report. No logs, videos,
 secrets, or device state were written by this work.
+
+
+## L. Post-merge offline hardening
+
+Journal entries distinguish intent, returned gestures, visual evidence, and
+semantic outcomes by action ID. An intent without a terminal ticket verdict
+blocks future live input from the same log directory. Historical serve entries
+with a visual verdict are read as visual evidence. Explicit operator
+reconciliation requires a fresh observation. Damaged records halt live input
+until the journal is reviewed.
+
+Each attempted serve verification has one `serve_verify` event. A recapture
+after an initial check is one retry. An observation error counts as an
+attempt and yields an unknown result. Returned gestures, probable semantics,
+and game-reported results remain distinct. The bool `ok` used by scheduling
+continues to accept probable evidence after the semantic check.
+
+These changes target offline regression coverage. Historical scores and
+performance figures belong to the recorded revisions. New device validation
+and journal overhead measurements are pending.

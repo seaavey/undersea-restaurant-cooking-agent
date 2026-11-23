@@ -5,8 +5,9 @@ Single source of truth for any agent or developer resuming work in this repo.
 every number below comes from recorded frames, hardware measurements, or
 verified live runs on the target device.
 
-Last updated: **2026-11-23** on branch `impl/undersea-agent-core` (`origin`:
-`https://github.com/seaavey/mlbb-cooking-agent.git`).
+The November 23 device observations were recorded on the implementation
+branch before PR #2 merged into `main`. See the reliability reports for the
+limits of each measured revision.
 
 ---
 
@@ -251,8 +252,7 @@ approval on `10608373C6104128` (tickets progressed `47 → 43`):
    and `forbidden` boxes in `itel_p661n_1612x720.yaml` stay enforced on every
    tap and tap sequence (including `recreate_on_serve`).
 4. **Ask before spending any ticket.**
-5. **Never push to `main` or merge PR #2.** All work stays on
-   `impl/undersea-agent-core`.
+5. **Never push to `main` or merge PRs without authorization.** Use a feature branch.
 6. **Never read, print, or commit secrets or local artefacts:** `.env`,
    `.env.*`, `logs/`, `SESSION.md`, videos.
 
@@ -351,3 +351,16 @@ cd ~/Projects/mlbb-cooking-agent
   Tahap 1 hybrid JEV & navigation spec
 - `docs/wiki/01-device-and-adb.md` … `docs/wiki/16-offline-ui-calibration.md` —
   topic guides
+
+
+## Reliability and interrupted actions
+
+The live CLI scans prior action journals in `logging.dir`. An unresolved
+Mulai or round-end confirmation, or malformed journal history, blocks live
+input. A fresh observation is required before an operator can reconcile a
+record. Intent alone remains uncertain. Dry-run remains available for
+observation. Keep the original journal and report a malformed file for review.
+
+Serve card changes are intermediate evidence. A matching count decrease is
+probable. Card disappearance and unchanged counts without independent proof
+remain unknown. The game results panel supplies a separate round total.
