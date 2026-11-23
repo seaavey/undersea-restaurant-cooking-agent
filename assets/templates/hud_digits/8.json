@@ -17,5 +17,7 @@
     1.0
   ],
   "grayscale": true,
-  "note": "held-out non-ticket HUD glyph (temp storage 3800)"
+  "note": "held-out non-ticket HUD glyph (temp storage 3800)",
+  "source_unavailable": true,
+  "source_unavailable_note": "source frame was deleted with logs/ and cannot be re-derived from a committed asset; this template is unverified against its original frame"
 }

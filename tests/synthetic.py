@@ -8,10 +8,16 @@ scheduler -> executor) without pretending to know the real UI.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import cv2
 import numpy as np
 
 W, H = 720, 1280
+
+if TYPE_CHECKING:  # annotation-only: the helpers import the real types at call time
+    from core.layout_profile import LayoutProfile
+    from core.vision_engine import TemplateLibrary
 
 # profile-space ROIs for the synthetic layout
 ROIS = {

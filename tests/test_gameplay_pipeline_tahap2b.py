@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import cv2
 import numpy as np
-import pytest
 
 from core.action_executor import ActionExecutor
 from core.config import load_config
@@ -25,7 +24,7 @@ from core.types import Box, FrameRecord, Point
 from core.vision_engine import TemplateLibrary, VisionEngine
 
 ROOT = Path(__file__).resolve().parents[1]
-FIX_REAL = Path(__file__).parent / "fixtures" / "real"
+FIX_REAL = Path(__file__).resolve().parents[1] / "assets" / "fixtures" / "real"
 DEMO_FRAMES = ROOT / "logs" / "videos" / "demo_frames"
 
 

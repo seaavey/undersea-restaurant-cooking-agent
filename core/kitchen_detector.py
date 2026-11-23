@@ -2,7 +2,7 @@
 
 All pixel boxes, green dial HSV bounds, ready-item slot coordinates, and the
 ``in_kitchen`` landmark gate were measured from untouched 1612x720 frames
-(``frame_kitchen_empty.png``, ``tests/fixtures/real/003..006.png``) and the
+(``frame_kitchen_empty.png``, ``assets/fixtures/real/003..006.png``) and the
 manual 30 fps recording (``logs/videos/demo-manual-20261122.mp4``, scaled
 uniformly from 1600x720 -> 1612x720).
 

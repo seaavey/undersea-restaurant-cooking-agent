@@ -75,7 +75,7 @@ def test_no_icons_means_unknown_order_not_a_guess():
 
 
 # ------------------------------------------- real-frame regressions (1612x720)
-REAL = Path(__file__).parent / "fixtures" / "real"
+REAL = Path(__file__).resolve().parents[1] / "assets" / "fixtures" / "real"
 
 
 def _real_detector():

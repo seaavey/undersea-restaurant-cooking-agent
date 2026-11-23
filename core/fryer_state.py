@@ -27,7 +27,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import cv2
 import numpy as np
 
 # Measured on real 1612x720 frames (rec-20261122-132141). Do not extend these

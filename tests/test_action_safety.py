@@ -1,6 +1,8 @@
 """No Android input: fail-closed executor tests with synthetic controls."""
 from types import SimpleNamespace
 
+import numpy as np
+
 from core.action_executor import ActionExecutor
 from core.cooking_scheduler import Action
 from core.layout_profile import LayoutProfile
@@ -171,8 +173,8 @@ def test_start_cooking_verifies_station_region_not_customer_region(monkeypatch):
         "customers": [{"id": "c1", "box": Box(1, 1, 20, 20).as_dict()}],
         "stations": [{"id": "grill", "box": Box(60, 60, 25, 25).as_dict()}],
     }
-    before = SimpleNamespace(png=b"before")
-    after = SimpleNamespace(png=b"after")
+    before = SimpleNamespace(png=b"before", bgr=np.zeros((4, 4, 3), dtype=np.uint8))
+    after = SimpleNamespace(png=b"after", bgr=np.zeros((4, 4, 3), dtype=np.uint8))
     monkeypatch.setattr(module, "diff_score", lambda *args: 50.0)
     verified_regions = []
     def region_diff(_self, png_a, png_b, box):
@@ -214,8 +216,8 @@ def test_unknown_target_region_does_not_turn_whole_screen_change_into_success(mo
         FakeController(), UnexpectedCapture(), LayoutProfile(),
         config={"frame_diff_threshold": 1.0},
     )
-    before = SimpleNamespace(png=b"before")
-    after = SimpleNamespace(png=b"after")
+    before = SimpleNamespace(png=b"before", bgr=np.zeros((4, 4, 3), dtype=np.uint8))
+    after = SimpleNamespace(png=b"after", bgr=np.zeros((4, 4, 3), dtype=np.uint8))
     executor._action_region = lambda action, obs: None
     executor._region_diff = lambda *args: 0.0
     monkeypatch.setattr(module, "diff_score", lambda *args: 42.0)

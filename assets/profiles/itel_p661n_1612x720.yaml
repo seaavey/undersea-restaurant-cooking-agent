@@ -2,7 +2,7 @@
 #
 # Provenance, not guesses:
 #   * base size + coordinates come from untouched `adb exec-out screencap`
-#     frames stored in assets/reference/real_session/ and tests/fixtures/real/
+#     frames stored in assets/reference/real_session/ and assets/fixtures/real/
 #   * deadline meter geometry was measured on 4x/14x zooms of frame 006 and
 #     verified to drain monotonically 0.95 -> 0.72 -> 0.49 -> 0.25 across four
 #     consecutive frames (tests/test_real_frames.py)

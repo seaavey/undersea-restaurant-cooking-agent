@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import inspect
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
 from .cooking_scheduler import Action
+from .geometry import CoordinateError, FrameMapper
 from .layout_profile import LayoutProfile
-from .screen_capture import decode_png, diff_score
+from .screen_capture import decode_png, diff_score, frame_image
 from .timing import RateLimiter
 from .types import Box, Point
 
@@ -64,6 +65,12 @@ class ExecutionResult:
     error: str = ""
     attempts: int = 1
     after_frame: Any | None = None
+    #: Wall time of the gesture itself (tap/drag/swipe sent to the device).
+    #: Kept separate from verification so a report can say where an action's
+    #: ~1 s actually went instead of lumping both into one number.
+    dispatch_seconds: float = 0.0
+    #: Wall time of settle + post-action capture + region verification.
+    verify_seconds: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +78,8 @@ class ExecutionResult:
             "ok": self.ok,
             "changed": self.changed,
             "duration": round(self.duration, 3),
+            "dispatch_seconds": round(self.dispatch_seconds, 3),
+            "verify_seconds": round(self.verify_seconds, 3),
             "point": self.point.as_tuple() if self.point else None,
             "error": self.error,
             "attempts": self.attempts,
@@ -122,6 +131,7 @@ class ActionExecutor:
         config: dict[str, Any] | None = None,
         anchors: dict[str, Point] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        journal: Any | None = None,
     ):
         cfg = config or {}
         self.controller = controller
@@ -144,12 +154,49 @@ class ActionExecutor:
         )
         self.anchors = {k: Point.from_any(v) for k, v in (anchors or {}).items()}
         self.clock = clock
-        self._last: tuple[Point, float] | None = None
+        # Optional durable journal (core/action_journal.py). Absent by default so
+        # the executor stays inert when nothing asks for crash recovery.
+        self.journal = journal
+        self._journal_seq = 0
+        self._last: tuple[Point, float, tuple] | None = None
         self._in_flight: set[str] = set()
         self.log: list[ExecutionResult] = []
         self.tap_log_writer: Callable[[dict[str, Any]], None] | None = None
 
     # ------------------------------------------------------------- resolution
+    def _target_space(self, frame: Any, obs_view: dict[str, Any] | None) -> tuple[int, int, FrameMapper | None]:
+        """Return (width, height, mapper) for the space taps must be expressed in.
+
+        Three cases, and the difference matters:
+
+        1. No frame (caller did not supply one): ask the controller, exactly as
+           before. Its answer is the device's own coordinate space.
+        2. Frame in device space (the calibrated itel case): `width`/`height` come
+           from the frame and no mapping is applied, so no rounding can drift.
+        3. Frame in a *different* space (`meta["display_size"]` declared by a
+           backend that downscaled): a `FrameMapper` is returned and every point
+           is mapped before the guard sees it. An unprovable transform raises
+           `CoordinateError`, which this executor treats as a refusal.
+
+        `wm size` is deliberately not consulted for case 2/3: on this device it
+        reports portrait 720x1612 while the gameplay frames are 1612x720, so it
+        would invert every coordinate.
+        """
+        if frame is None:
+            try:
+                width, height = self.controller.screen_size()
+            except Exception:
+                width, height = (0, 0)
+            return int(width), int(height), None
+        width = int(getattr(frame, "width", 0) or 0)
+        height = int(getattr(frame, "height", 0) or 0)
+        meta = getattr(frame, "meta", None) or {}
+        display = meta.get("display_size") if isinstance(meta, dict) else None
+        if display:
+            dw, dh = int(display[0]), int(display[1])
+            return dw, dh, FrameMapper(width, height, dw, dh)
+        return width, height, None
+
     def resolve_point(self, action: Action, obs_view: dict[str, Any] | None = None) -> Point:
         """Map an action to a screen point using observation-derived targets."""
         view = obs_view or {}
@@ -219,6 +266,22 @@ class ActionExecutor:
             pass
         return {}
 
+    def _journal_id(self, action: Action, key: str) -> str:
+        """A unique id per dispatch so retries never overwrite an earlier record."""
+        self._journal_seq += 1
+        return f"{key}#{self._journal_seq}"
+
+    @staticmethod
+    def _identity(action: Action) -> tuple:
+        """What the guard compares: a gesture is only a duplicate of itself.
+
+        The served dish is part of the identity because two different dishes can
+        share one customer's drop point. Comparing only the screen point blocked
+        a legitimate second serve on the 2026-11-23 round (``fries`` then
+        ``soda`` at (849,236)) with ``duplicate tap suppressed``.
+        """
+        return (action.type, action.target_id, action.customer, action.station, action.item)
+
     # ---------------------------------------------------------------- execute
     def execute(self, action: Action, obs_view: dict[str, Any] | None = None,
                 frame: Any | None = None) -> ExecutionResult:
@@ -240,14 +303,7 @@ class ActionExecutor:
             self.log.append(res)
             return res
 
-        width = height = 0
-        if frame is not None:
-            width, height = frame.width, frame.height
-        else:
-            try:
-                width, height = self.controller.screen_size()
-            except Exception:
-                width, height = (0, 0)
+        width, height, mapper = self._target_space(frame, obs_view)
         source: Point | None = None
         recreate_pts: list[Point] = []
         if action.type == "SERVE_CUSTOMER" and self.serve_gesture == "drag":
@@ -258,9 +314,25 @@ class ActionExecutor:
                 and not (action.params or {}).get("skip_recreate")
             ):
                 recreate_pts = self._serve_recreate_sequence(obs_view, action.item)
+        mapped_from: dict[str, Any] | None = None
         try:
             if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
                 raise GuardError("screen dimensions unavailable; gesture refused")
+            # Map frame pixels → display pixels BEFORE any guard or gesture. A
+            # mapper that cannot prove the transform raises CoordinateError, and
+            # an unprovable coordinate is a refusal, not a best guess.
+            if mapper is not None and not mapper.identical:
+                mapper.validate()
+                frame_points = list(points)
+                mapped_points = [mapper.map_point(pt) for pt in frame_points]
+                if source is not None:
+                    source = mapper.map_point(source)
+                recreate_pts = [mapper.map_point(pt) for pt in recreate_pts]
+                mapped_from = {"frame": [mapper.frame_width, mapper.frame_height],
+                               "display": [mapper.display_width, mapper.display_height],
+                               "points": [p.as_tuple() for p in frame_points]}
+                points = mapped_points
+                point = points[0]
             for pt in points:
                 self.guard.check_point(pt, width, height)
             if source is not None:
@@ -270,13 +342,14 @@ class ActionExecutor:
                     raise GuardError("drag path crosses forbidden region")
                 for pt in recreate_pts:
                     self.guard.check_point(pt, width, height)
-        except GuardError as exc:
+        except (GuardError, CoordinateError) as exc:
             res = ExecutionResult(action=action, ok=False, changed=False, point=point,
                                   duration=time.monotonic() - start, error=str(exc))
             self.log.append(res)
             return res
 
         if self._last and self._last[0] == point and \
+                self._last[2] == self._identity(action) and \
                 (time.monotonic() - self._last[1]) < self.dedupe_window:
             res = ExecutionResult(action=action, ok=False, changed=False, point=point,
                                   duration=0.0, error="duplicate tap suppressed")
@@ -284,10 +357,20 @@ class ActionExecutor:
             return res
 
         self._in_flight.add(key)
+        action_id = self._journal_id(action, key)
+        dispatched = False
         try:
             if frame is None:
                 frame = self.capture.capture()
             self.guard.allow_tap()
+            # The intent goes to disk BEFORE the gesture: a crash between these
+            # two lines must leave evidence that an irreversible input may have
+            # been sent, so a restart can reconcile instead of repeating it.
+            if self.journal is not None:
+                self.journal.note_intent(action_id, action.type,
+                                         point=point.as_tuple(),
+                                         gesture_kind=("drag" if source is not None else "tap"))
+            gesture_started = time.monotonic()
             if source is not None and recreate_pts and hasattr(self.controller, "drag_and_tap_sequence"):
                 min_spacing = max(0.05, (1.0 / max(1, self.guard.max_taps_per_second)) - 0.05)
                 delay_s = max(self.tap_sequence_delay, min_spacing)
@@ -318,7 +401,14 @@ class ActionExecutor:
             else:
                 self.controller.tap(point.x, point.y)
                 gesture = "tap"
-            self._last = (point, time.monotonic())
+            self._last = (point, time.monotonic(), self._identity(action))
+            dispatched = True
+            dispatch_seconds = time.monotonic() - gesture_started
+            if self.journal is not None:
+                # "The gesture call returned" is not "the game reacted".
+                self.journal.note_dispatched(action_id, action.type, ok=True,
+                                             gesture=gesture,
+                                             dispatch_seconds=round(dispatch_seconds, 3))
             if self.tap_log_writer:
                 payload: dict[str, Any] = {
                     "action": action.as_dict(),
@@ -326,6 +416,8 @@ class ActionExecutor:
                     "source": source.as_tuple() if source else None,
                     "gesture": gesture,
                 }
+                if mapped_from is not None:
+                    payload["mapped_from"] = mapped_from
                 if gesture == "tap_sequence":
                     payload["tap_sequence"] = [p.as_tuple() for p in points]
                 elif gesture == "drag_and_tap_sequence":
@@ -336,15 +428,29 @@ class ActionExecutor:
                 if gesture == "drag_and_tap_sequence"
                 else (max(self.settle, 0.25) if action.type == "SERVE_CUSTOMER" else self.settle)
             )
+            verify_started = time.monotonic()
             time.sleep(settle)
             after = self.capture.capture()
             ok, changed, note = self._verify(action, obs_view, frame, after)
+            verify_seconds = time.monotonic() - verify_started
+            if self.journal is not None:
+                self.journal.note_verified(action_id, action.type, verified=ok,
+                                           reason=note, changed=changed)
             res = ExecutionResult(action=action, ok=ok, changed=changed, point=point,
                                   duration=time.monotonic() - start,
-                                  error="" if ok else note, after_frame=after)
+                                  error="" if ok else note, after_frame=after,
+                                  dispatch_seconds=dispatch_seconds,
+                                  verify_seconds=verify_seconds)
             self.log.append(res)
             return res
         except Exception as exc:  # noqa: BLE001 - surface as failed action
+            if self.journal is not None and dispatched:
+                # The gesture was handed to the device and *then* something
+                # raised (post-tap verify, PNG encode, decode). The input may or
+                # may not have landed, so this must be recorded as uncertain --
+                # never as "not dispatched", which would invite a duplicate tap.
+                self.journal.note_dispatch_uncertain(action_id, action.type,
+                                                     error=str(exc))
             res = ExecutionResult(action=action, ok=False, changed=False, point=point,
                                   duration=time.monotonic() - start, error=str(exc))
             self.log.append(res)
@@ -381,13 +487,17 @@ class ActionExecutor:
         Live serving has an additional card-item semantic check in the state
         machine; this pixel check alone never proves the requested item was served.
         """
-        changed = diff_score(before.png, after.png) >= self.change_threshold
+        # frame_image(), not `.png`: a streaming provider leaves png empty and
+        # carries the pixels in bgr. Decoding the empty bytes raised
+        # `!buf.empty()` inside cv2.imdecode, which crashed serve verification.
+        before_img, after_img = frame_image(before), frame_image(after)
+        changed = diff_score(before_img, after_img) >= self.change_threshold
         region = self._action_region(action, obs_view)
         # Unknown target regions cannot establish action success: unrelated
         # animation elsewhere in the frame must not count as this action.
         if region is None:
             return False, changed, f"cannot verify {action.type}: no target region known"
-        delta = self._region_diff(before.png, after.png, region)
+        delta = self._region_diff(before_img, after_img, region)
         ok = delta >= self.change_threshold
         return ok, changed, "" if ok else f"{action.type} target region unchanged (delta {delta:.2f})"
 
@@ -421,13 +531,17 @@ class ActionExecutor:
             return self.profile.rois.get("assembly")
         return None
 
-    def _region_diff(self, png_a: bytes, png_b: bytes, box: Box) -> float:
-        """Mean abs diff restricted to `box`."""
+    def _region_diff(self, png_a, png_b, box: Box) -> float:
+        """Mean abs diff restricted to `box`.
+
+        Accepts PNG bytes OR decoded arrays: a streaming provider hands over
+        pixels with an empty `png`, and decoding those bytes crashed verification.
+        """
         import cv2
         import numpy as np
 
-        a = decode_png(png_a)
-        b = decode_png(png_b)
+        a = png_a if hasattr(png_a, "shape") else decode_png(png_a)
+        b = png_b if hasattr(png_b, "shape") else decode_png(png_b)
         if a.shape != b.shape:
             return 255.0
         h, w = a.shape[:2]
@@ -466,7 +580,7 @@ class ActionExecutor:
                                   int(duration_ms))
             time.sleep(self.settle)
             after = self.capture.capture()
-            changed = self._region_diff(before.png, after.png, roi) >= self.change_threshold
+            changed = self._region_diff(frame_image(before), frame_image(after), roi) >= self.change_threshold
             return ExecutionResult(action=Action("SELECT_INGREDIENT", item="shelf_swipe"),
                                    ok=changed, changed=changed,
                                    duration=time.monotonic() - start, point=start_point,

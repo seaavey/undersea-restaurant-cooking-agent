@@ -46,6 +46,7 @@ REASON_CODES = {
     "idle_station": 4,
     "anticipate": 5,
     "dedupe": 6,
+    "no_action": 6,
 }
 
 # Only these states may receive a new cooking action.
@@ -55,6 +56,65 @@ USABLE_STATION_STATES = {"idle"}
 def station_family(station_id: str) -> str:
     """`oven_2` -> `oven`: slot ids share their machine family by prefix."""
     return str(station_id).split("_", 1)[0]
+
+
+# Dispenser taps that only add a topping to a pizza base, with the ingredient the
+# banner names when that topping has run out. Measured on the 2026-11-23 round:
+# 16 of 166 taps went to these two coordinates while the game was displaying
+# "Bahan tidak tersedia: Sosis, Bawang", because the kitchen detector cannot see
+# that the dispensers are empty and kept emitting them.
+TOPPING_TAPS: dict[tuple[int, int], str] = {
+    (682, 388): "bawang",   # onion
+    (682, 464): "sosis",    # sausage
+}
+
+#: How long a START_COOKING suppresses a repeat cook for the same dish, in
+#: ADDITION to the station's `job_eta`. The measured ETA is a lower bound on
+#: cooking time, not a completion signal: the kitchen detector emits
+#: `job_eta=0.25` for the oven, so a 0.25 s ETA used to expire a job while the
+#: oven was still full and let the planner re-cook pizza ~0.4 s after the
+#: previous burst (8 pizza cooks / 16 duplicate topping taps in one round).
+#: A station that is genuinely empty is still free to cook, because
+#: `_pick_station` only accepts `idle`/empty stations.
+COOK_MIN_HOLD_SECONDS = 6.0
+
+
+def _shortage_keys(shortages) -> set[str]:
+    """Comparable tokens for a shortage list (alias-mapped, lowercased)."""
+    from .order_detector import canonical_item
+
+    keys: set[str] = set()
+    for name in shortages or ():
+        low = str(name).strip().lower()
+        if not low:
+            continue
+        keys.add(low)
+        keys.add(canonical_item(low))
+    return keys
+
+
+def strip_shortage_taps(points, shortages):
+    """Drop topping-dispenser taps whose ingredient the game says is unavailable.
+
+    Returns `(kept_points, dropped_labels)`. Only the two measured dispenser
+    coordinates are considered, so a station's own product taps are never
+    removed by a same-named shortage.
+    """
+    if points is None:
+        return points, []
+    down = _shortage_keys(shortages)
+    if not down:
+        return points, []
+
+    kept, dropped = [], []
+    for pt in points:
+        xy = pt.as_tuple() if hasattr(pt, "as_tuple") else tuple(pt)
+        label = TOPPING_TAPS.get((int(xy[0]), int(xy[1])))
+        if label is not None and _shortage_keys([label]) & down:
+            dropped.append(label)
+            continue
+        kept.append(pt)
+    return kept, dropped
 
 
 @dataclass
@@ -298,7 +358,11 @@ class Planner:
                                   station=station.id, customer=None, reason="anticipate",
                                   priority=5, confidence=station.confidence, params=params)
 
-        return Action("WAIT", reason="dedupe", priority=6)
+        # Nothing to do this tick. The reason must say so: this branch is the
+        # plan's fallthrough, not a dedupe. Labelling it "dedupe" made a 14.71 s
+        # stall of 59 identical WAITs in the 2026-11-23 round read like a
+        # duplicate-suppression bug instead of "no action was available".
+        return Action("WAIT", reason="no_action", priority=6)
 
     # --------------------------------------------------------------- helpers
     @staticmethod
@@ -550,8 +614,20 @@ class Planner:
         key = f"START_COOKING:{station.id}:{food}"
         if state.is_blocked(key, now):
             return None
-        params = ({"job_eta": station.job_eta}
-                  if getattr(station, "job_eta", None) is not None else {})
+        params: dict[str, Any] = ({"job_eta": station.job_eta}
+                                  if getattr(station, "job_eta", None) is not None else {})
+        # A topping the game has declared unavailable must not be tapped: the
+        # detector cannot see an empty dispenser, so the tap is pure noise (16 of
+        # them in the 2026-11-23 round). The station's own sequence is resolved
+        # here so the filtered list can be pinned into `params`, which the
+        # executor prefers over the station's raw sequence.
+        raw_seq = list(getattr(station, "tap_sequence", None) or [])
+        if raw_seq:
+            kept, dropped = strip_shortage_taps(raw_seq, obs.shortages)
+            if dropped:
+                params["tap_sequence"] = [p.as_tuple() if hasattr(p, "as_tuple") else p
+                                          for p in kept]
+                params["skipped_shortage_taps"] = sorted(set(dropped))
         return Action("START_COOKING", target_id=f"station:{station.id}", item=food,
                       station=station.id, customer=customer.id, reason=reason,
                       priority=priority, confidence=min(customer.confidence, station.confidence),
@@ -568,6 +644,9 @@ class Planner:
         if fill is None or customer.deadline_confidence < 0.5:
             return False
         return fill <= self.deadline_abandon_below
+
+    #: Retention of the old class-level name for callers that reference it.
+    COOK_MIN_HOLD_SECONDS = COOK_MIN_HOLD_SECONDS
 
     @staticmethod
     def _already_cooking(food: str, state: WorldState, now: float | None = None) -> bool:
@@ -597,6 +676,16 @@ class Planner:
             if job and not job.get("finished"):
                 eta = job.get("eta")
                 if eta is None or now < eta:
+                    continue
+                # The ETA has passed, but the detector still sees this station as
+                # occupied/empty-but-loaded. The measured ETA (0.25 s for the
+                # oven) is a lower bound on cooking time, not a completion
+                # signal, so a job whose ETA expired while the station is still
+                # visibly busy must not free the slot: that is what re-packed an
+                # already-full oven and cost 8 pizza bursts in one round.
+                # Only "the station looks idle again" releases it, before the
+                # hold expires.
+                if now < eta + COOK_MIN_HOLD_SECONDS:
                     continue
             if not self._capacity_allows(station.id, obs, state):
                 continue

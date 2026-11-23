@@ -12,7 +12,7 @@ from core.kitchen_detector import KitchenDetector
 
 ROOT = Path(__file__).resolve().parents[1]
 REF_REAL = ROOT / "assets" / "reference" / "real_session"
-FIX_REAL = Path(__file__).parent / "fixtures" / "real"
+FIX_REAL = Path(__file__).resolve().parents[1] / "assets" / "fixtures" / "real"
 DEMO_FRAMES = ROOT / "logs" / "videos" / "demo_frames"
 
 

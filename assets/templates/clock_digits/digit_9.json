@@ -1,0 +1,22 @@
+{
+  "name": "9",
+  "threshold": 0.72,
+  "multiscale": [
+    0.9,
+    1.0,
+    1.1
+  ],
+  "use_grayscale": true,
+  "source": "session clock badge, 20261123-113853/002_gameplay_confirmed_TAP_MULAI.png",
+  "source_box": {
+    "x": 805,
+    "y": 22,
+    "w": 9,
+    "h": 14
+  },
+  "calibration_size": [
+    1612,
+    720
+  ],
+  "glyph_mask": "binary, brightness > 65"
+}

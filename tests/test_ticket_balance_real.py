@@ -11,7 +11,7 @@ import pytest
 from core.ticket_guard import TicketGuard
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "tests" / "fixtures" / "real" / "lobby_01.png"
+FIXTURE = ROOT / "assets" / "fixtures" / "real" / "lobby_01.png"
 NAV = ROOT / "logs" / "capture" / "navigator"
 REC = ROOT / "logs" / "recordings" / "rec-20261122-124750" / "frames"
 

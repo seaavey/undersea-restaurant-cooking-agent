@@ -13,14 +13,13 @@ import threading
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
 
-from core.screen_capture import decode_png, encode_png
+from core.screen_capture import decode_png
 from core.ticket_guard import TicketGuard
 
-FIXTURE = Path(__file__).parent / "fixtures" / "real" / "lobby_01.png"
+FIXTURE = Path(__file__).resolve().parents[1] / "assets" / "fixtures" / "real" / "lobby_01.png"
 
 
 class FakeAdb:
@@ -122,7 +121,6 @@ def test_body_finishing_early_still_kills_once():
 
 def test_ticket_read_after_force_stop_waits_for_lobby():
     """Reading right after the kill fails on real devices; wait_for_lobby retries."""
-    adb = FakeAdb(lobby_after_kill=True)
 
     class SlowLobbyAdb(FakeAdb):
         def __init__(self) -> None:

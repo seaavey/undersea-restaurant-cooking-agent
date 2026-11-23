@@ -26,7 +26,7 @@ cd ~/Projects/mlbb-cooking-agent
 bars, products). It exists to test geometry logic (bar position, tile bands,
 product above tile) without a device.
 
-`tests/fixtures/real/` holds untouched device frames:
+`assets/fixtures/real/` holds untouched device frames:
 
 ```
 003.png 004.png 005.png 006.png   # consecutive gameplay frames (3 s apart)
@@ -56,7 +56,7 @@ silently pass without hardware.
 
 ## Adding a test for a new finding
 
-1. Save the frame into `tests/fixtures/real/` with a descriptive name.
+1. Save the frame into `assets/fixtures/real/` with a descriptive name.
 2. Assert the property (confidence range, box, monotonicity), not the exact
    pixel value.
 3. If the property depends on a threshold, cite the measurement in a comment.

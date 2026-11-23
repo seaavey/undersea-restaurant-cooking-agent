@@ -1,6 +1,6 @@
 {
   "name": "hud:ticket_icon",
-  "source_image": "tests/fixtures/real/lobby_01.png",
+  "source_image": "assets/fixtures/real/lobby_01.png",
   "source_box": {
     "x": 1338,
     "y": 10,

@@ -41,9 +41,32 @@ HUD_ICON_MIN_BRIGHTNESS = 75.0
 HUD_DIGIT_THRESHOLD = 0.70
 HUD_DIGITS_DIR = Path(__file__).resolve().parents[1] / "assets" / "templates" / "hud_digits"
 
+# Round cost drawn ON the Mulai button (ticket icon + digit), measured on a live
+# entry frame (1612x720, 2026-11-23). The top-right HUD shows a *different*
+# balance on this device (read 43 while the button said 1), so the button digit
+# -- not the HUD -- is what decides whether a round is affordable.
+COST_DIGIT_SEARCH = Box(1452, 632, 34, 32)
+COST_DIGIT_V_MAX = 180          # digit measured V~193; button fill V~238
+COST_DIGIT_MIN_AREA = 20
+COST_DIGIT_MAX_W = 24
+COST_DIGIT_MAX_H = 30
+COST_DIGIT_MIN_CONF = 0.70
+LEGACY_DIGITS_DIR = Path(__file__).resolve().parents[1] / "assets" / "templates" / "digits"
+
 
 @dataclass
 class TicketReading:
+    """A ticket measurement.
+
+    `count` is a *balance*: how many rounds the player can still afford. It is
+    what a spending decision compares against a price. A reading that carries
+    only a price must leave `count` as None, otherwise a `count > 0` gate check
+    silently authorises the tap using the price against itself (observed
+    failure mode: price 5 with balance 1 would pass).
+
+    `round_cost` is the price of one round, read off the Mulai button.
+    """
+
     count: int | None
     confidence: float
     digit_box: Box | None = None
@@ -54,6 +77,13 @@ class TicketReading:
     @property
     def known(self) -> bool:
         return self.count is not None and self.confidence >= 0.5
+
+    @property
+    def affordable(self) -> bool | None:
+        """True/False only when both the balance and the price are known."""
+        if self.count is None or self.round_cost is None:
+            return None
+        return self.count - self.round_cost >= 0
 
     def as_dict(self) -> dict[str, Any]:
         return {"count": self.count, "confidence": round(self.confidence, 3),
@@ -263,6 +293,106 @@ class TicketGuard:
             round_cost=1,
         )
 
+    @classmethod
+    def read_round_cost_from_image(cls, img: np.ndarray | None) -> TicketReading:
+        """Read the ticket cost drawn on the Mulai button.
+
+        The button carries a ticket icon plus a single digit; that digit is the
+        price of one round. The top-right HUD shows a different counter on this
+        device, so the two numbers disagree (observed: HUD 43, button 1) and only
+        this one may authorise spending a ticket. Fail-closed: any ambiguity
+        returns ``TicketReading(None, ...)`` with a ``source`` naming the reason.
+        """
+        if img is None or img.ndim < 2:
+            return TicketReading(None, 0.0, source="none")
+        h_img, w_img = img.shape[:2]
+        if w_img <= h_img:
+            return TicketReading(None, 0.0, source="none")
+
+        sx = w_img / float(HUD_BASE_SIZE[0])
+        sy = h_img / float(HUD_BASE_SIZE[1])
+        box = Box(int(round(COST_DIGIT_SEARCH.x * sx)), int(round(COST_DIGIT_SEARCH.y * sy)),
+                  max(1, int(round(COST_DIGIT_SEARCH.w * sx))),
+                  max(1, int(round(COST_DIGIT_SEARCH.h * sy)))).clip(w_img, h_img)
+        if box.is_empty():
+            return TicketReading(None, 0.0, source="none")
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        zone = gray[box.y:box.y2, box.x:box.x2]
+        # The digit is darker than the bright button fill; nothing else in the
+        # window is that dark, so the components are the digit's pixels.
+        mask = (zone < COST_DIGIT_V_MAX).astype(np.uint8) * 255
+        n, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+
+        cands: list[tuple[int, int, int, int]] = []
+        for i in range(1, n):
+            cx, cy, cw, ch, area = (int(v) for v in stats[i])
+            if area < COST_DIGIT_MIN_AREA:
+                continue
+            if cw > COST_DIGIT_MAX_W or ch > COST_DIGIT_MAX_H:
+                continue
+            if ch < cw:          # a digit is taller than it is wide at this scale
+                continue
+            cands.append((cx, cy, cw, ch))
+        if len(cands) != 1:
+            return TicketReading(None, 0.0, source="cost_digit_ambiguous")
+        cx, cy, cw, ch = cands[0]
+
+        fx, fy = box.x + cx, box.y + cy
+        pad = 3
+        crop = img[max(0, fy - pad):min(h_img, fy + ch + pad),
+                   max(0, fx - pad):min(w_img, fx + cw + pad)]
+        label, conf = cls._identify_digit_static(crop)
+        ok, buf = cv2.imencode(".png", crop)
+        raw = buf.tobytes() if ok else None
+        digit_box = Box(fx, fy, cw, ch)
+        if label is None or conf < COST_DIGIT_MIN_CONF:
+            return TicketReading(None, conf, digit_box=digit_box, raw_digit=raw,
+                                 source="cost_digit_unreadable")
+        # Only recognized labels may become an integer; an unknown glyph is not 0.
+        value = int("".join(ch for ch in str(label) if ch.isdigit()) or "x") \
+            if any(ch.isdigit() for ch in str(label)) else None
+        if value is None:
+            return TicketReading(None, conf, digit_box=digit_box, raw_digit=raw,
+                                 source="cost_digit_unreadable")
+        return TicketReading(count=None, confidence=conf, digit_box=digit_box,
+                             raw_digit=raw, source="mulai_button", round_cost=value)
+
+    def read_entry_affordable(self) -> TicketReading:
+        """Balance and round price for an entry decision, both from the entry frame.
+
+        The HUD balance and the Mulai button price are two different numbers on
+        this device (observed: HUD 43, button 1). A spending decision needs both:
+        the price alone cannot say whether the player can afford it, and the
+        balance alone does not say what a round costs. Returns a reading whose
+        `count` stays None unless the balance was actually read, so a
+        `count > 0` check can never pass on a price.
+        """
+        img = decode_png(self._screencap())
+        balance = self.read_ticket_from_image(img)
+        cost = self.read_round_cost_from_image(img)
+        cost_value = cost.round_cost
+        if cost_value is None:
+            return TicketReading(None, cost.confidence, digit_box=cost.digit_box,
+                                 raw_digit=cost.raw_digit,
+                                 source=f"round_cost_unreadable:{cost.source}")
+        if balance.count is None:
+            return TicketReading(None, min(balance.confidence, cost.confidence),
+                                 digit_box=balance.digit_box,
+                                 raw_digit=balance.raw_digit,
+                                 source=f"balance_unreadable:{balance.source}",
+                                 round_cost=cost_value)
+        return TicketReading(count=balance.count,
+                             confidence=min(balance.confidence, cost.confidence),
+                             digit_box=balance.digit_box,
+                             raw_digit=balance.raw_digit,
+                             source=f"hud_balance+{cost.source}",
+                             round_cost=cost_value)
+
+    def read_round_cost(self) -> TicketReading:
+        """Read the Mulai button's round cost from the current device frame."""
+        return self.read_round_cost_from_image(decode_png(self._screencap()))
+
     def read_ticket(self) -> TicketReading:
         """Read the top-right HUD ticket balance from the current device frame.
 
@@ -280,6 +410,36 @@ class TicketGuard:
             m = ((hsv[:, :, 2] < v_max) & (hsv[:, :, 1] >= 140)).astype(np.uint8)
             out.append(cv2.resize(m * 255, (32, 48), interpolation=cv2.INTER_AREA))
         return out
+
+    @staticmethod
+    def _identify_digit_static(crop: np.ndarray) -> tuple[str | None, float]:
+        """Compare a digit crop to assets/templates/digits/* via binary masks.
+
+        Static so the cost reader can be a classmethod. Labels come from the
+        sidecar ``name`` when present, but a ``digit_1`` style name is reduced to
+        the digit itself -- the caller needs a number, not a filename.
+        """
+        if not LEGACY_DIGITS_DIR.exists():
+            return None, 0.0
+        probe = TicketGuard._digit_masks(crop)
+        best: tuple[str | None, float] = (None, 0.0)
+        for png in sorted(LEGACY_DIGITS_DIR.glob("*.png")):
+            sidecar = png.with_suffix(".json")
+            label = png.stem
+            if sidecar.exists():
+                try:
+                    label = json.loads(sidecar.read_text()).get("name", label)
+                except (OSError, ValueError):
+                    pass
+            label = str(label).rsplit("_", 1)[-1] if str(label).startswith("digit_") else str(label)
+            tpl_img = cv2.imread(str(png), cv2.IMREAD_COLOR)
+            if tpl_img is None:
+                continue
+            ref = TicketGuard._digit_masks(tpl_img)
+            score = max(float(np.mean(a == r)) for a in probe for r in ref)
+            if score > best[1]:
+                best = (label, score)
+        return best
 
     def _identify_digit(self, crop: np.ndarray) -> tuple[str | None, float]:
         """Compare the digit to assets/templates/digits/* via binary masks.

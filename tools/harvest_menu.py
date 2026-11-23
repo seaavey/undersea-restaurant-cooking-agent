@@ -21,7 +21,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cv2
 import numpy as np
 
-from core.types import Box
 from core.screen_capture import decode_png, encode_png
 
 ROW1 = Path("/home/seaavey/.hermes/images/clip_20261122_000622_2.png")

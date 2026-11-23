@@ -7,13 +7,11 @@ decision logic, not live gameplay.
 
 from __future__ import annotations
 
-import pytest
-
 from core.cooking_scheduler import Planner, Scheduler, WorldState
 from core.order_detector import GameObservation, OrderItem, OrderSlot, StationSlot
 from core.recipe_engine import Recipe, RecipeBook, Step
-from core.shop_state import (Buff, CookConstraints, ObservedField, ShopObservation,
-                             ShopState, cook_constraints, merge_shop_state)
+from core.shop_state import (Buff, ObservedField, ShopObservation,
+                             ShopState, cook_constraints)
 from core.types import Box, Point
 
 

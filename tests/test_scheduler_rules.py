@@ -6,8 +6,6 @@ All observations here are constructed directly (no CV), so a pass proves the
 
 from __future__ import annotations
 
-import pytest
-
 from core.cooking_scheduler import Action, Planner, Scheduler, WorldState, station_family
 from core.order_detector import GameObservation, OrderItem, OrderSlot, StationSlot
 from core.recipe_engine import Recipe, RecipeBook, Step

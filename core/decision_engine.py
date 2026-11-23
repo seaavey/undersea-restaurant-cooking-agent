@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .cooking_scheduler import Action, station_family
-from .jev_client import ALLOWED_ACTIONS, AMBIGUOUS, JevClient, JevConfig, JevError, build_question, state_for_jev
+from .jev_client import ALLOWED_ACTIONS, JevClient, JevConfig, JevError, build_question, state_for_jev
 
 
 @dataclass
@@ -81,13 +81,13 @@ class DecisionEngine:
             reason = f"choice {resp.choice!r} not among candidates"
         elif str(chosen.get("action")) not in ALLOWED_ACTIONS:
             reason = f"candidate action {chosen.get('action')!r} not allowed"
-        if reason:
+        if reason or chosen is None:
             self.last_source = "fallback"
             self.last_trace.source = "fallback"
             self.last_trace.fallback_reason = reason
             self.traces.append(self.last_trace.as_dict())
             return deterministic
-        action = self._action_from_candidate(chosen, deterministic)
+        action = self._action_from_candidate(chosen)
         if action is None:
             self.last_source = "fallback"
             self.last_trace.source = "fallback"
@@ -227,7 +227,7 @@ class DecisionEngine:
         return cands
 
     @staticmethod
-    def _action_from_candidate(cand: dict[str, Any], fallback: Action) -> Action | None:
+    def _action_from_candidate(cand: dict[str, Any]) -> Action | None:
         action = cand.pop("_action", None)
         if action is None:
             if cand.get("action") == "WAIT":

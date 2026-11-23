@@ -28,15 +28,17 @@ rate.
 
 ## Two real defects this benchmark exposed
 
-The first run of this tool reported `order_detect` at **7174 ms** and a cycle rate
-of **0.070 cycles/s** — slower than the recorded 1.3 fps live baseline. Both
-causes were real bugs, not measurement noise:
+The first run of this tool reported `order_detect` at **7174 ms** and a cycle
+rate of **0.070 cycles/s** — slower than the recorded 1.3 fps live baseline.
+Both causes were real bugs, not measurement noise:
 
-1. `VisionEngine.detect_any(img, names=[])` fell through `names or library.names()`
-   and scanned the **whole frame with all 16 templates**. The shortage sweep
-   called it with an empty prefix list on every frame.
-2. `vision.profile_path` pointed at the uncalibrated `assets/profiles/default.yaml`,
-   whose empty ROIs make every region lookup the full frame.
+1. `VisionEngine.detect_any(img, names=[])` fell through
+   `names or library.names()` and scanned the **whole frame with all 16
+   templates**. The shortage sweep called it with an empty prefix list on every
+   frame.
+2. `vision.profile_path` pointed at the uncalibrated
+   `assets/profiles/default.yaml`, whose empty ROIs make every region lookup the
+   full frame.
 
 With `names=[]` returning nothing and the profile pointing at the measured
 `itel_p661n_1612x720.yaml`, detection went from **~1378 ms to ~127 ms** for the
@@ -44,8 +46,8 @@ same detections (verified unchanged on the 34-frame set: 17 customer slots with
 burger, fries-family and pizza identities). A constant-template NaN guard in
 `match_template` was also collapsed into the single threshold mask.
 
-Remaining costs are honest: `diff_score` (~75 ms) decodes and downscales two full
-frames per call, and `decode_png` (~34 ms) is inherent to PNG.
+Remaining costs are honest: `diff_score` (~75 ms) decodes and downscales two
+full frames per call, and `decode_png` (~34 ms) is inherent to PNG.
 
 ## Comparison with the recorded live baseline
 

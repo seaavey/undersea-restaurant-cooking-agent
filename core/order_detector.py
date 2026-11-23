@@ -201,6 +201,21 @@ class GameObservation:
         }
 
 
+def aggregate_foods(foods: list[str]) -> list[OrderItem]:
+    """Collapse a card's detected foods into one item per dish with a count.
+
+    One card can ask for the same dish more than once - a live frame on the itel
+    P661N showed four burger icons on a single card. Emitting four `OrderItem`s
+    made every consumer serve one and consider the rest unrequested, so the
+    duplicate count is carried in `quantity` instead.
+    """
+    counted: dict[str, int] = {}
+    for food in foods:
+        key = canonical_item(food)
+        counted[key] = counted.get(key, 0) + 1
+    return [OrderItem(food=k, quantity=v) for k, v in counted.items()]
+
+
 class OrderDetector:
     def __init__(self, engine: VisionEngine, profile: LayoutProfile,
                  config: dict[str, Any] | None = None,
@@ -302,11 +317,13 @@ class OrderDetector:
     # ----------------------------------------------------------------- main
     def detect(self, frame, img: np.ndarray | None = None) -> GameObservation:
         """Detect customers/orders/stations from a BGR image (already oriented)."""
-        from .screen_capture import decode_png
+        from .screen_capture import frame_image
 
         self._frame_index += 1
         if img is None:
-            img = decode_png(frame.png)
+            # Prefer the array the capture backend already decoded; re-decoding
+            # the PNG costs ~0.05 s and the encode before it ~0.13 s per tick.
+            img = frame_image(frame)
         h, w = img.shape[:2]
         obs = GameObservation(
             frame_index=self._frame_index,
@@ -318,7 +335,6 @@ class OrderDetector:
         customers_roi = self.profile.scaled_roi("customers", w, h)
         orders_roi = self.profile.scaled_roi("orders", w, h)
         stations_roi = self.profile.scaled_roi("stations", w, h)
-        progress_roi = self.profile.scaled_roi("progress", w, h)
         timer_roi = self.profile.scaled_roi("timer", w, h)
         inventory_roi = self.profile.scaled_roi("inventory", w, h)
         shortage_roi = self.profile.scaled_roi("shortage", w, h)
@@ -348,10 +364,14 @@ class OrderDetector:
         order_hits = _dedupe(order_hits, center_frac=0.45)
         # One dish can match several templates: `fries` and `fries_row2` are the
         # same illustration harvested twice, and `pizza` is a strict crop of what
-        # `pizza_raw` also matches. `max_dy` must stay generous: on real frames
-        # two stacked icons on one card differ by ~54 px in height, and `order:icecream`
-        # reaches ~70 px tall once its cone is included.
-        order_hits = _dedupe_same_food(order_hits, max_dx=16, max_dy=1 << 20)
+        # `pizza_raw` also matches. Two *distinct* icons on one card must survive:
+        # on a real frame stacked icons differ by ~54 px in height and
+        # `order:icecream` reaches ~70 px once its cone is included, while the
+        # duplicate pairs above differ by a few pixels. max_dy is therefore the
+        # ceiling on a fraction-of-height allowance (see _dedupe_same_food), not a
+        # value to pass as "no limit" - doing that collapsed four stacked burgers
+        # into one order.
+        order_hits = _dedupe_same_food(order_hits, max_dx=16, max_dy=24, max_dy_frac=0.60)
         obs.raw_detections = customer_hits + order_hits + station_hits + inventory_hits
 
         # ---- customers
@@ -367,7 +387,7 @@ class OrderDetector:
                 id=cid,
                 order_box=det.box,
                 tap_point=det.point or det.box.center,
-                items=[OrderItem(food=canonical_item(f)) for f in foods],
+                items=aggregate_foods(foods),
                 confidence=det.confidence,
                 order_confidence=order_conf,
                 ingredients=[canonical_item(i) for i in ingredients],
@@ -400,10 +420,16 @@ class OrderDetector:
                 items: list[OrderItem] = []
                 for det in group:
                     food = canonical_item(_strip(det.label, ORDER_PREFIX))
-                    if any(i.food == food for i in items):
+                    qty = int(det.extra.get("quantity", 1))
+                    # A card can ask for the SAME dish several times (four burger
+                    # icons on one card). Those must become one item with
+                    # quantity=4, never be dropped: dropping them made the
+                    # scheduler cook and serve only the first one.
+                    existing = next((i for i in items if i.food == food), None)
+                    if existing is not None:
+                        existing.quantity += qty
                         continue
-                    items.append(OrderItem(food=food,
-                                           quantity=int(det.extra.get("quantity", 1))))
+                    items.append(OrderItem(food=food, quantity=qty))
                 group_boxes = [d.box for d in group if d.box is not None]
                 card_box = Box.bounding(group_boxes) if group_boxes else group[0].box
                 assert card_box is not None
@@ -654,10 +680,6 @@ def _outside(outer: Box, inner: Box) -> Box:
     return Box(outer.x, outer.y, inner.x - outer.x, outer.h)
 
 
-def _center_x(det: Detection) -> float:
-    return det.box.center.x if det.box is not None else -1e9
-
-
 def _same_card(a: Detection, b: Detection) -> bool:
     """True when two order icons are drawn on the same customer card.
 
@@ -709,8 +731,14 @@ def _dedupe_same_food(detections: list[Detection], max_dx: int = 80, max_dy: int
             dy = abs(prev.box.center.y - det.box.center.y)
             dw = abs(prev.box.w - det.box.w)
             dh = abs(prev.box.h - det.box.h)
-            if dx <= max_dx and dy <= max(max_dy, max_dy_frac * min(prev.box.h, det.box.h)) \
-                    and dw <= max_dx and dh <= max_dy:
+            # `max_dy` is a CEILING on the vertical allowance, not a candidate
+            # value: the allowance is the fraction of the box height, capped by
+            # max_dy. Using max() here let a caller pass a huge max_dy and switch
+            # the vertical test off entirely - four burger icons stacked on one
+            # card (same x, dy 40 px) then collapsed into a single order, which is
+            # the reported "only the first burger is served" bug.
+            dy_limit = min(max_dy_frac * min(prev.box.h, det.box.h), max_dy)
+            if dx <= max_dx and dy <= dy_limit and dw <= max_dx and dh <= max_dy:
                 twin = prev
                 break
         if twin is None:
@@ -760,7 +788,3 @@ def _iou_simple(a: Box, b: Box) -> float:
         return 0.0
     return inter / float(a.area + b.area - inter)
 
-
-def _shrink(box: Box, ratio: float) -> Box:
-    dx = int(box.w * ratio); dy = int(box.h * ratio)
-    return Box(box.x + dx, box.y + dy, max(1, box.w - 2 * dx), max(1, box.h - 2 * dy))

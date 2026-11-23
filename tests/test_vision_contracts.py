@@ -8,10 +8,9 @@ templates on every detection (~2.4 s/frame on the i5-6200U).
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from core.types import Box
-from core.vision_engine import TemplateLibrary, VisionEngine
+from core.vision_engine import VisionEngine
 from tests import synthetic
 
 

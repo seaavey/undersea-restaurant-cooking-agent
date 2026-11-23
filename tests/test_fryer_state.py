@@ -16,7 +16,7 @@ import pytest
 from core.fryer_state import (EMPTY_BASELINE, FILLED_REFERENCE, FILL_DELTA,
                               FRYER_BASKETS, classify, read_baskets)
 
-REAL = Path(__file__).parent / "fixtures" / "real"
+REAL = Path(__file__).resolve().parents[1] / "assets" / "fixtures" / "real"
 FRAME = REAL / "006.png"
 
 

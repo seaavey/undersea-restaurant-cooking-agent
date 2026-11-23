@@ -93,10 +93,10 @@ class EntryGate:
                    int(region.h * height / calibration_height)).clip(width, height)
 
     def enter(self, dry_run: bool = False) -> GateResult:
-        from .screen_capture import decode_png
+        from .screen_capture import frame_image as _px
 
         frame = self.capture.capture()
-        img = decode_png(frame.png)
+        img = _px(frame)
         found = self.find_entry(img)
         if found is None:
             return GateResult(status="no_entry_visible",
@@ -135,6 +135,16 @@ class EntryGate:
         if ticket is None or not ticket.known or ticket.count is None or ticket.count <= 0:
             result.detail = "ticket count unknown or zero; entry tap refused"
             return result
+        # `count` is a balance, so it alone does not prove affordability: the
+        # button price must also be known and covered by it.
+        affordable = ticket.affordable
+        if affordable is None:
+            result.detail = "round cost unknown; entry tap refused"
+            return result
+        if not affordable:
+            result.detail = (f"balance {ticket.count} below round cost "
+                             f"{ticket.round_cost}; entry tap refused")
+            return result
 
         for attempt in range(1, self.max_attempts + 1):
             result.attempts = attempt
@@ -142,13 +152,13 @@ class EntryGate:
             result.tapped = True
             time.sleep(self.post_tap_wait)
             after = self.capture.capture()
-            changed = diff_score(frame.png, after.png) >= self.change_threshold
-            still_there = self.find_entry(decode_png(after.png))
+            changed = diff_score(_px(frame), _px(after)) >= self.change_threshold
+            still_there = self.find_entry(_px(after))
             result.history.append({
                 "attempt": attempt,
                 "changed": changed,
                 "entry_still_visible": still_there is not None,
-                "diff": round(diff_score(frame.png, after.png), 2),
+                "diff": round(diff_score(_px(frame), _px(after)), 2),
             })
             self.logger("entry_gate", {"attempt": attempt, "changed": changed,
                                        "still_visible": still_there is not None})

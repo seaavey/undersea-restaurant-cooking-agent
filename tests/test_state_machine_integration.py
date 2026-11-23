@@ -6,9 +6,7 @@ which is the rule the spec forbids breaking. Offline only (fake capture).
 
 from __future__ import annotations
 
-import pytest
-
-from core.action_executor import ActionExecutor, ExecutionResult, SafetyGuard
+from core.action_executor import ExecutionResult
 from core.cooking_scheduler import Action, Planner, Scheduler
 from core.layout_profile import LayoutProfile
 from core.order_detector import GameObservation, OrderItem, OrderSlot

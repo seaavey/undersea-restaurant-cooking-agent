@@ -9,7 +9,7 @@ from core.vision_engine import TemplateLibrary, VisionEngine
 
 ROOT = Path(__file__).resolve().parents[1]
 SCREENSHOTS = ROOT / "logs" / "mlbb-calibration"
-TEMPLATES = ROOT / "tests" / "fixtures" / "ui_calibration"
+TEMPLATES = ROOT / "assets" / "fixtures" / "ui_calibration"
 
 
 EXPECTED = {

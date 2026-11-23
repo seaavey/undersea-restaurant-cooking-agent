@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from core.action_executor import ActionExecutor, SafetyGuard
+from core.action_journal import ActionJournal
 from core.adb_controller import AdbController, AdbError
 from core.config import load_config, load_env_file
 from core.cooking_scheduler import Planner, Scheduler
@@ -46,7 +47,8 @@ from core.order_detector import OrderDetector
 from core.presentation import overlay_lines
 from core.recipe_engine import RecipeBook
 from core.recorder import Recorder, prune_recordings
-from core.screen_capture import AdbCapture
+from core.round_clock import RoundClock
+from core.screen_capture import AdbCapture, build_capture, frame_image
 from core.shop_state import ShopState
 from core.state_machine import CookingAgent, State
 from core.ticket_guard import TicketGuard
@@ -73,10 +75,20 @@ def setup_logging(config) -> tuple[logging.Logger, Path]:
 
 
 class JsonlLog:
-    def __init__(self, path: Path):
+    """Append-only JSONL writer.
+
+    `path` is used verbatim. `new_run=True` truncates it and stamps the session
+    start, so a second `play` cannot append a new round onto the previous run's
+    events: two runs in one file made a single round look 1169 s long because the
+    timestamps of both runs were interleaved.
+    """
+
+    def __init__(self, path: Path, new_run: bool = False):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        self._fh = path.open("a", encoding="utf-8")
+        self._fh = path.open("w" if new_run else "a", encoding="utf-8")
+        if new_run:
+            self.write("run_start", {"pid": os.getpid()})
 
     def write(self, kind: str, payload: dict) -> None:
         self._fh.write(json.dumps({"ts": time.time(), "kind": kind, **payload}, default=str) + "\n")
@@ -144,6 +156,7 @@ def preflight(config, logger) -> dict:
     jev_cfg = JevConfig.from_config(config.section("jev"))
     codiv_conf = jev_cfg.provider_conf(jev_cfg.provider)
     codiv_env = str(codiv_conf.get("api_key_env") or "CODIV_API_KEY")
+    report["info"]["capture"] = capture_health(config, report["info"].get("serial"))
     report["info"]["jev"] = {
         "enabled": jev_cfg.enabled,
         "provider": jev_cfg.provider,
@@ -172,8 +185,65 @@ class Runner:
         self.recorder: Recorder | None = None
         self.last_obs = None
         self.last_frame = None
+        self._capture = None
 
     # ----------------------------------------------------------- build
+    def _build_capture(self, controller, profile, serial: str | None):
+        """Build the configured capture provider and log what was chosen.
+
+        `capture.backend` defaults to `adb`, so an existing config keeps the
+        previous behaviour. `scrcpy` is opt-in and needs the calibrated frame
+        size (the profile's base size), because a downscaled frame would put
+        every tap in the wrong coordinate space.
+        """
+        cfg = self.config
+        backend = str(cfg.get("capture.backend") or "adb").lower()
+        size = (int(profile.base_width or 0), int(profile.base_height or 0))
+        try:
+            capture = build_capture(cfg, controller=controller,
+                                    expected_size=size, serial=serial)
+        except (ValueError, RuntimeError) as exc:
+            raise SystemExit(f"capture backend {backend!r} unusable: {exc}")
+        self.logger.info("capture backend: %s (%s)", backend,
+                         getattr(capture, "name", backend))
+        self.jsonl.write("capture_backend", {
+            "configured": backend,
+            "provider": getattr(capture, "name", backend),
+            "frame_size": list(size),
+            "async": bool(cfg.get("capture.async_capture", False)),
+            "fallback": bool(cfg.get("capture.fallback.enabled", False)),
+        })
+        if hasattr(capture, "start"):
+            capture.start()
+        self._capture = capture
+        return capture
+
+    def _stop_capture(self) -> None:
+        """Stop the capture provider once, and report the fallback state if any.
+
+        A scrcpy stream owns two child processes; failing to stop them leaves a
+        zombie decoder and a stuck adb forward in a long-lived session. Repeated
+        calls are safe (every provider's `stop()` is idempotent).
+        """
+        capture = getattr(self, "_capture", None)
+        if capture is None:
+            return
+        switches = getattr(capture, "switches", 0)
+        using = getattr(capture, "using", None)
+        if switches:
+            self.logger.warning("capture provider fell back to %s (%d switch(es)): %s",
+                                using, switches, getattr(capture, "last_error", ""))
+            self.jsonl.write("capture_fallback", {"using": using,
+                                                  "switches": switches,
+                                                  "error": getattr(capture, "last_error", "")})
+        try:
+            if hasattr(capture, "stop"):
+                capture.stop()
+        except Exception as exc:  # noqa: BLE001 - cleanup must not mask the result
+            self.logger.warning("capture stop failed: %s", exc)
+        finally:
+            self._capture = None
+
     def build(self) -> CookingAgent:
         cfg = self.config
         adb_kwargs = {
@@ -215,7 +285,7 @@ class Runner:
                          len(usable), [r.name for r in usable])
         scheduler = Scheduler(Planner(recipes, cfg.section("scheduling"), require_validated=True))
 
-        capture = AdbCapture(controller=controller, use_raw=bool(cfg.get("capture.raw_screencap", False)))
+        capture = self._build_capture(controller, profile, info.serial)
         guard = SafetyGuard(profile, cfg.section("safety"),
                             dry_run=bool(cfg.get("runtime.dry_run", True)))
         executor = ActionExecutor(controller, capture, profile, guard=guard,
@@ -259,7 +329,7 @@ class Runner:
                                            profile.forbidden and profile.is_forbidden(x, y, w, h)),
                                    },
                                    logger=lambda k, e: self.logger.info("ENTRY %s", e),
-                                   ticket_reader=TicketGuard(adb=controller).read_ticket)
+                                   ticket_reader=TicketGuard(adb=controller).read_entry_affordable)
             self.logger.info("entry gate armed with templates: %s",
                              cfg.get("runtime.entry_templates"))
 
@@ -361,8 +431,8 @@ class Runner:
                 break
             self.agent.step()
             if self.last_frame is not None:
-                img = cv2.imdecode(__import__("numpy").frombuffer(self.last_frame.png, __import__("numpy").uint8),
-                                   cv2.IMREAD_COLOR)
+                # frame_image(): a streaming provider has no PNG bytes.
+                img = frame_image(self.last_frame)
                 if img is not None:
                     lines = overlay_lines(self.last_obs)
                     decision = self.agent.decision_engine.last_trace.as_dict() \
@@ -390,6 +460,9 @@ class Runner:
     def _finish(self) -> int:
         agent = self.agent
         assert agent is not None
+        # Stop the provider before summarising: a live scrcpy stream owns child
+        # processes and must be reaped even when the session ended in ERROR.
+        self._stop_capture()
         summary = agent.summary()
         self.jsonl.write("summary", summary)
         if self.recorder is not None:
@@ -407,6 +480,63 @@ class Runner:
 
 
 # ----------------------------------------------------------------------- CLI
+def capture_health(config, serial: str | None = None) -> dict:
+    """Report which capture providers this machine can actually run.
+
+    A provider that is installed but cannot be *proven* usable is reported with
+    the reason, so `doctor` distinguishes "not installed" from "installed but
+    untested". It never starts a stream: `doctor` must stay free and passive.
+    """
+    import shutil
+
+    backend = str(config.get("capture.backend") or "adb").lower()
+    scrcpy_bin = shutil.which(str(config.get("capture.scrcpy_path") or "scrcpy"))
+    ffmpeg_bin = shutil.which(str(config.get("capture.scrcpy.ffmpeg_path") or "ffmpeg"))
+    adb_bin = shutil.which(str(config.get("device.adb_path") or "adb"))
+    profile = None
+    path = config.get("vision.profile_path")
+    if path:
+        try:
+            profile = LayoutProfile.load(config.resolve_path(path))
+        except Exception:
+            profile = None
+    frame_size = None
+    if profile is not None and profile.base_width and profile.base_height:
+        frame_size = [int(profile.base_width), int(profile.base_height)]
+
+    problems: list[str] = []
+    if backend == "scrcpy":
+        if not scrcpy_bin:
+            problems.append(f"scrcpy not on PATH ({config.get('capture.scrcpy_path')})")
+        if not ffmpeg_bin:
+            problems.append("ffmpeg not on PATH (Arch: sudo pacman -S ffmpeg)")
+        if not serial:
+            problems.append("no device serial; scrcpy needs an attached device")
+        if not frame_size:
+            problems.append("no calibrated profile size; refusing to guess the frame size")
+    elif backend in {"adb", "adb_raw", "adb_png"}:
+        if not adb_bin:
+            problems.append(f"adb not on PATH ({config.get('device.adb_path', 'adb')})")
+    else:
+        problems.append(f"unknown capture.backend {backend!r}")
+
+    return {
+        "configured": backend,
+        "adb": adb_bin,
+        "scrcpy": scrcpy_bin,
+        "ffmpeg": ffmpeg_bin,
+        "frame_size": frame_size,
+        "async_capture": bool(config.get("capture.async_capture", False)),
+        "fallback": bool(config.get("capture.fallback.enabled", False)),
+        # `max_frame_age_seconds` is a SECONDS value; the old key said `_ms` and
+        # reported 0.75, which reads as 0.75 ms (1 ms) instead of 750 ms. A
+        # safety threshold must not be mislabelled in the report a human reads.
+        "freshness_max_age_seconds": config.get("capture.buffer.max_frame_age_seconds"),
+        "usable": not problems,
+        "problems": problems,
+    }
+
+
 def cmd_doctor(config, logger) -> int:
     report = preflight(config, logger)
     print(json.dumps(report, indent=2, default=str))
@@ -427,7 +557,7 @@ def cmd_run(config, args, logger) -> int:
         config = config.with_overrides({"runtime": {"dry_run": False}})
     elif dry_run:
         config = config.with_overrides({"runtime": {"dry_run": True}})
-    jsonl = JsonlLog(config.resolve_path(config.get("logging.dir")) / "events.jsonl")
+    jsonl = JsonlLog(config.resolve_path(config.get("logging.dir")) / "events.jsonl", new_run=True)
     runner = Runner(config, args, logger, jsonl)
     try:
         code = runner.run()
@@ -441,6 +571,27 @@ def cmd_run(config, args, logger) -> int:
     finally:
         jsonl.close()
     return code
+
+
+def _configured_capture(config, controller, profile, serial: str | None, logger):
+    """Build the capture provider named by `capture.backend` for any command.
+
+    `cmd_navigate` and `cmd_play` each hardcoded `AdbCapture`, so setting
+    `capture.backend: scrcpy` changed nothing for them — the navigator silently
+    ran on ADB screenshots (1612x720) while the operator believed the stream was
+    in use. Both now go through this one helper so the configured backend is
+    honoured everywhere, and the choice is logged so a run's evidence says which
+    provider actually produced its frames.
+    """
+    backend = str(config.get("capture.backend") or "adb").lower()
+    size = (int(profile.base_width or 0), int(profile.base_height or 0))
+    capture = build_capture(config, controller=controller,
+                            expected_size=size, serial=serial)
+    logger.info("capture backend: %s (%s) frame_size=%s", backend,
+                getattr(capture, "name", backend), size)
+    if hasattr(capture, "start"):
+        capture.start()
+    return capture
 
 
 def cmd_navigate(config, args, logger) -> int:
@@ -462,7 +613,9 @@ def cmd_navigate(config, args, logger) -> int:
                                dry_run=dry_run)
     info = controller.wait_for_device(timeout=10)
     logger.info("ADB device: %s (%s)", info.serial, info.model)
-    capture = AdbCapture(controller=controller, use_raw=bool(config.get("capture.raw_screencap", False)))
+    profile_path = config.resolve_path(config.get("vision.profile_path"))
+    profile = LayoutProfile.load(profile_path) if profile_path.exists() else LayoutProfile()
+    capture = _configured_capture(config, controller, profile, info.serial, logger)
     library = TemplateLibrary(config.resolve_path(config.get("vision.template_dir")),
                               defaults=config.section("vision"))
     engine = VisionEngine(library, config.section("vision"))
@@ -480,7 +633,7 @@ def cmd_navigate(config, args, logger) -> int:
     ticket_guard = TicketGuard(adb=controller)
     nav = build_navigator(config, controller, capture, engine, logger=logger,
                           dry_run=dry_run, visual_advisor=visual_advisor,
-                          ticket_reader=ticket_guard.read_ticket)
+                          ticket_reader=ticket_guard.read_entry_affordable)
     nav.allow_ticket_spend = bool(args.tap_mulai)
     if args.max_steps:
         nav.max_steps = args.max_steps
@@ -573,15 +726,30 @@ def cmd_play(config, args, logger) -> int:
 
     log_dir = config.resolve_path(config.get("logging.dir"))
     log_dir.mkdir(parents=True, exist_ok=True)
-    round_jsonl = JsonlLog(log_dir / "play_round_events.jsonl")
+    # One file per run: appending let two runs interleave and made a single
+    # round appear far longer than it was. The pid+suffix keeps two runs started
+    # in the same second from truncating each other's file.
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    run_id = f"{stamp}-{os.getpid()}"
+    run_path = log_dir / f"play_round_events-{run_id}.jsonl"
+    bump = 1
+    while run_path.exists():
+        bump += 1
+        run_path = log_dir / f"play_round_events-{run_id}-{bump}.jsonl"
+    round_jsonl = JsonlLog(run_path, new_run=True)
 
     recipes = RecipeBook(config.resolve_path(config.get("recipes.dir"))).load()
     usable = recipes.usable()
-    capture = AdbCapture(controller=controller, use_raw=bool(config.get("capture.raw_screencap", False)))
+    capture = _configured_capture(config, controller, profile, info.serial, logger)
     guard = SafetyGuard(profile, config.section("safety"), dry_run=dry_run)
+    # Durable pre-dispatch journal: a crash after an irreversible gesture must
+    # leave evidence that the input may have been sent, instead of the round
+    # being unaccountable from the run's own artifacts.
+    journal = ActionJournal(log_dir / f"action_journal-{run_id}.jsonl")
     executor = ActionExecutor(controller, capture, profile, guard=guard,
                               config=config.section("runtime"),
-                              anchors=Runner._anchors(profile))
+                              anchors=Runner._anchors(profile),
+                              journal=journal)
     executor.tap_log_writer = lambda rec: round_jsonl.write("tap", rec)
 
     shop_state = None
@@ -602,7 +770,7 @@ def cmd_play(config, args, logger) -> int:
     ticket_guard = TicketGuard(adb=controller)
     nav = build_navigator(config, controller, capture, engine, logger=logger,
                           dry_run=dry_run, visual_advisor=jev_client,
-                          ticket_reader=ticket_guard.read_ticket)
+                          ticket_reader=ticket_guard.read_entry_affordable)
 
     orch_box: list[SessionOrchestrator] = []
 
@@ -633,13 +801,38 @@ def cmd_play(config, args, logger) -> int:
             logger=_on_round_log,
             decision_engine=decision, entry_gate=None, shop_state=shop_state,
         )
+        # The measured round clock reads the game's own banner bar. The configured
+        # length only supplies the seconds-per-fraction scale, so a wrong guess
+        # cannot stop cooking (see core/round_clock.py).
+        agent.round_clock = RoundClock(
+            round_seconds=agent.default_round_seconds,
+            started_at=agent.clock.now(),
+            clock_now=agent.clock.now(),
+        )
         agent.session_seconds = round_dur
         agent.start()
         deadline = time.monotonic() + round_dur
+        clock_log_every = 1.0
+        next_clock_log = 0.0
         while (not (orch_box and orch_box[0]._stop)
                and agent.state not in {State.STOPPED, State.DONE, State.ERROR}
                and time.monotonic() < deadline):
+            tick_t0 = time.monotonic()
             agent.step()
+            # Per-tick observability: the clock sample and the decision it produced
+            # are what make a "why did cooking stop" question answerable offline.
+            sample = getattr(agent, "_clock_sample", None)
+            if sample is not None and tick_t0 >= next_clock_log:
+                next_clock_log = tick_t0 + clock_log_every
+                round_jsonl.write("clock", {
+                    "state": sample.state.value,
+                    "remaining": (None if sample.remaining is None
+                                  else round(sample.remaining, 2)),
+                    "fraction": sample.fraction,
+                    "confidence": round(sample.confidence, 3),
+                    "source": sample.source,
+                    "frame": agent.metrics.get("frames"),
+                })
             if decision is not None and decision.last_source in {"jev", "fallback"}:
                 trace = decision.last_trace.as_dict()
                 round_jsonl.write("jev", trace)
@@ -648,11 +841,40 @@ def cmd_play(config, args, logger) -> int:
                             trace.get("fallback_reason") or (trace.get("jev") or {}).get("choice"))
             if agent.frame is not None:
                 try:
-                    img = decode_png(agent.frame.png)
+                    img = frame_image(agent.frame)
                     if nav._read_signal(img, "nav:round_confirm").passed:
                         end_shot = log_dir / "capture" / "play_round_end.png"
                         end_shot.parent.mkdir(parents=True, exist_ok=True)
-                        end_shot.write_bytes(agent.frame.png)
+                        # as_png() encodes from bgr once when the provider
+                        # delivered pixels instead of bytes.
+                        end_shot.write_bytes(agent.frame.as_png())
+                        # Positive round-end observation: the only signal allowed
+                        # to make the clock report a measured 0.0.
+                        if agent.round_clock is not None:
+                            agent.round_clock.observe(
+                                img, now=agent.clock.now(),
+                                round_end_confirmed=True)
+                        # The game's own tally, for counter reconciliation. The
+                        # values are not machine-readable at this glyph size, so
+                        # the reading records the panel geometry and stays None;
+                        # a crop is saved for a human to transcribe.
+                        try:
+                            from core.score_reader import crop_value, read_results_panel
+
+                            score = read_results_panel(img)
+                            round_jsonl.write("score_panel", score.as_dict())
+                            served_row = score.rows.get("items_served")
+                            shot = crop_value(img, served_row) if served_row else None
+                            if shot is not None:
+                                from core.screen_capture import encode_png
+
+                                score_crop = log_dir / "capture" / "play_round_score.png"
+                                score_crop.parent.mkdir(parents=True, exist_ok=True)
+                                score_crop.write_bytes(encode_png(shot))
+                                round_jsonl.write("score_crop_saved",
+                                                  {"path": str(score_crop)})
+                        except Exception as exc:  # noqa: BLE001
+                            round_jsonl.write("score_panel", {"error": str(exc)})
                         round_jsonl.write("round_end_saved", {"path": str(end_shot)})
                         agent.stop()
                         break
@@ -660,12 +882,32 @@ def cmd_play(config, args, logger) -> int:
                     pass
             time.sleep(max(0.0, agent.tick))
         summary = agent.summary()
+        # Reconcile from the same event stream the JSONL already carries, so the
+        # comparison exists in the run's own artifacts rather than in a later
+        # hand-written analysis.
+        try:
+            from core.counter_reconcile import CounterReconciler
+
+            with run_path.open(encoding="utf-8") as fh:
+                recon = CounterReconciler()
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    recon.on_event(rec.get("kind", ""), rec)
+            summary["counters"] = recon.reconcile(game_items_served=None)
+        except Exception as exc:  # noqa: BLE001 - reporting must never break a round
+            summary["counters"] = {"error": str(exc)}
         round_jsonl.write("round_summary", summary)
         return summary
 
     orch = SessionOrchestrator(
         nav,
-        ticket_reader=ticket_guard.read_ticket,
+        ticket_reader=ticket_guard.read_entry_affordable,
         round_runner=round_runner,
         validated_recipe_count=len(usable),
         dry_run=dry_run,

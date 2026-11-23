@@ -9,9 +9,7 @@ template box that still agrees with its own calibration geometry.
 from __future__ import annotations
 
 import numpy as np
-import pytest
-
-from core.game_navigator import (APP_CLOSED, EVENT_MENU, GAMEPLAY_CONFIRMED,
+from core.game_navigator import (EVENT_MENU, GAMEPLAY_CONFIRMED,
                                  INVITE_POPUP, LOBBY, ROUND_END,
                                  UNDERSEA_RESTAURANT, GameNavigator,
                                  build_navigator)
@@ -109,8 +107,6 @@ def _png(width=1612, height=720, seed=0, brightness=95):
 
 def _frame(width=1612, height=720, brightness=95):
     """A decoded frame whose Event-button patch is bright enough to mean 'lobby'."""
-    import cv2
-
     from core.screen_capture import decode_png
 
     return decode_png(_png(width=width, height=height, brightness=brightness))

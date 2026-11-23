@@ -105,7 +105,6 @@ def test_clock_badge_variants_each_cover_one_session_art(engine):
 
     # Whichever variant matches, the pair must classify both frames as gameplay.
     for path in (white, pink):
-        img = cv2.imread(str(path))
         best = max(_score(engine, path, "nav:gameplay_clock"),
                    _score(engine, path, "nav:gameplay_clock_pink"))
         assert best >= 0.85, f"{path.name}: no clock variant cleared the gate ({best:.3f})"

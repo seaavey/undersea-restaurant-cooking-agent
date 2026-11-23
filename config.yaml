@@ -17,7 +17,9 @@ runtime:
   entry_max_attempts: 2
   tick_seconds: 0.02          # responsive decision tick; ADB capture paces hardware
   session_seconds: 300        # local automation WATCHDOG, not the in-game round length
-  round_seconds_default: 90   # verified 90s countdown in demo-manual-20261122.mp4
+  round_seconds_default: 120  # measured countdown on 002_gameplay_confirmed_TAP_MULAI.png
+                              # (2026-11-23 round); it is an ESTIMATE — an exhausted
+                              # estimate degrades to "unknown", never to a hard stop
   max_actions_before_resync: 40
   action_settle_seconds: 0.15
   detection_timeout_seconds: 3.0

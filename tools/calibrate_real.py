@@ -26,7 +26,7 @@ import numpy as np
 
 from core.config import load_config
 from core.layout_profile import ROI_NAMES, LayoutProfile
-from core.screen_capture import decode_png, encode_png, image_size
+from core.screen_capture import decode_png, image_size
 from core.types import Box
 from core.vision_engine import TemplateLibrary, VisionEngine
 

@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable
 
 from .action_executor import ActionExecutor, GuardError
 from .cooking_scheduler import Action, Scheduler
+from .latency import LatencyRecorder, RateMeter, StageRates
 from .order_detector import GameObservation, OrderDetector
 from .timing import Clock
 
@@ -64,6 +65,7 @@ class CookingAgent:
         decision_engine=None,
         entry_gate=None,
         shop_state=None,
+        recorder: LatencyRecorder | None = None,
     ):
         cfg = config or {}
         self.capture = capture
@@ -101,13 +103,34 @@ class CookingAgent:
         self._prefetched_frame: Any | None = None
         self._prefetched_observation: GameObservation | None = None
         self._last_serve_card_gone: bool = False
+        # Customers seen in the previous frame. A card that vanishes without the
+        # agent serving it is an abandoned order (the user's "customer kabur"),
+        # which no metric counted before.
+        self._seen_customers: set[str] = set()
+        # Optional measured round clock (core/round_clock.py). When present it is
+        # the authority for "how much playable time is left"; the configured round
+        # length only supplies the seconds-per-fraction scale and a prior.
+        self.round_clock = None
+        self._clock_sample = None
+        self.abandoned: list[dict[str, Any]] = []
+        self._last_served_customer: str | None = None
         self.transitions: list[tuple[float, State, State, str]] = []
+        # Per-tick latency instrumentation. `recorder` is optional so callers that
+        # do not benchmark (every existing test, the navigator) pay nothing.
+        self.recorder = recorder
+        self.rates = {
+            "capture": RateMeter(),
+            "vision": RateMeter(),
+            "decision": RateMeter(),
+            "action": RateMeter(),
+        }
         self.metrics = {
             "frames": 0,
             "actions": 0,
             "verified": 0,
             "failed_actions": 0,
             "served": 0,
+            "abandoned": 0,
             "recoveries": 0,
             "jev_calls": 0,
             "jev_fallbacks": 0,
@@ -146,6 +169,20 @@ class CookingAgent:
         self._stop = True
         self._set(State.STOPPED, "EMERGENCY STOP")
 
+    def _record(self, stage: str, started_ns: int) -> None:
+        """Record one pipeline stage from a `perf_counter_ns` start; a no-op otherwise.
+
+        Also ticks the per-stage event meter so the report can separate capture
+        fps, vision fps and decision throughput — four numbers that are easy to
+        confuse and that "30 fps video" must never be used to stand in for.
+        """
+        if self.recorder is None:
+            return
+        self.recorder.span(stage, started_ns)
+        meter = self.rates.get(stage)
+        if meter is not None:
+            meter.tick()
+
     def _set(self, new: State, why: str = "") -> None:
         if new != self.state:
             self.transitions.append((self.clock.now(), self.state, new, why))
@@ -173,17 +210,46 @@ class CookingAgent:
                 self.frame = self._prefetched_frame
                 self._prefetched_frame = None
                 self.metrics["frames"] += 1
+                if self.recorder is not None:
+                    self.recorder.count("prefetched_frames")
                 if self._prefetched_observation is not None:
                     self.observation = self._prefetched_observation
                     self._prefetched_observation = None
                 else:
+                    t_vision = time.perf_counter_ns()
                     self.observation = self.detector.detect(self.frame)
+                    self._record("vision", t_vision)
             else:
+                t_capture = time.perf_counter_ns()
                 self.frame = self.capture.capture()
+                self._record("capture", t_capture)
+                if self.recorder is not None:
+                    meta = getattr(self.frame, "meta", None) or {}
+                    age = meta.get("frame_age")
+                    if isinstance(age, (int, float)):
+                        self.recorder.add("frame_age", float(age))
+                    dropped = meta.get("dropped_frames")
+                    if isinstance(dropped, int) and dropped:
+                        self.recorder.count("dropped_frames", dropped)
+                    self.recorder.count("frames_captured")
                 self.metrics["frames"] += 1
+                t_vision = time.perf_counter_ns()
                 self.observation = self.detector.detect(self.frame)
+                self._record("vision", t_vision)
             if hasattr(self.scheduler, "state") and hasattr(self.scheduler.state, "prune_customers"):
                 self.scheduler.state.prune_customers({c.id for c in self.observation.customers})
+            self._track_customer_exits()
+            if self.round_clock is not None:
+                # Fold this frame's countdown observation into the clock. The
+                # frame is the same one the detector just read, so the reading and
+                # the gameplay observation describe the same instant.
+                try:
+                    from .screen_capture import frame_image
+
+                    self._clock_sample = self.round_clock.observe(
+                        frame_image(self.frame), now=self.clock.now())
+                except Exception as exc:  # noqa: BLE001 - a clock must never break a tick
+                    self.log("round_clock", {"error": str(exc)})
             if self.preview_writer:
                 self.preview_writer(self.frame, self.observation)
 
@@ -234,13 +300,27 @@ class CookingAgent:
                 self._consecutive_unknown = 0
 
             self._set(State.DECIDE, "observed")
+            t_decide = time.perf_counter_ns()
             action = self._decide()
+            self._record("plan", t_decide)
             if action is None:
                 self._set(State.OBSERVE, "no action")
                 return StepResult(self.state, self.observation, None, None, self.clock.now() - t0)
+            if self.recorder is not None:
+                # A WAIT is a decision ("do not act this tick"), so it counts as
+                # one. Only a real gesture counts as a command — collapsing the
+                # two would report a decision rate the executor never matched.
+                self.recorder.count("decisions")
+                if action.type not in {"WAIT", "REOBSERVE"}:
+                    self.recorder.count("commands")
 
             self._set(State.ACT, action.type)
+            t_action = time.perf_counter_ns()
             execution = self.executor.execute(action, self.observation.as_dict(), frame=self.frame)
+            if action.type not in {"WAIT", "REOBSERVE"}:
+                # WAIT/REOBSERVE send no gesture, so timing them as a dispatch
+                # would inflate the actionable latency with idle ticks.
+                self._record("dispatch", t_action)
             self.actions_taken += 1
             self.metrics["actions"] += 1
             self._actions_since_resync += 1
@@ -266,6 +346,10 @@ class CookingAgent:
                     if hasattr(execution, "error"):
                         execution.error = note
             self.scheduler.note_result(action, ok, now=self.clock.now())
+            if ok and action.type == "SERVE_CUSTOMER" and action.customer:
+                # Remember who we just served: their card disappearing is a
+                # delivery, not an abandoned order.
+                self._last_served_customer = action.customer
             if ok and action.type == "SERVE_CUSTOMER" and self._last_serve_card_gone and action.customer:
                 st = getattr(self.scheduler, "state", None)
                 if st is not None:
@@ -388,6 +472,58 @@ class CookingAgent:
             )
         return ok, reason
 
+    def _track_customer_exits(self) -> None:
+        """Count customers whose card vanished without this agent serving them.
+
+        A served customer's card also disappears, so exit alone is not evidence
+        of abandonment: the id must not be the one we just served. Both cases
+        remove the card, which is why the served id is cleared here before the
+        comparison.
+
+        Only real gameplay frames are counted. The entry page, the round-end
+        overlay and any frame where the gameplay clock is absent show no cards at
+        all, and treating that as "everyone left" would invent abandonments.
+        """
+        obs = self.observation
+        if obs is None:
+            return
+        current = {c.id for c in obs.customers}
+        gone = self._seen_customers - current
+        if gone and not self._gameplay_visible():
+            # Screen changed class (entry page, summary overlay, loading); the
+            # baseline must reset instead of counting a mass departure. The
+            # served-customer exemption goes with it: this reset already means we
+            # cannot tell who left, so it must not survive to exempt a reused id
+            # on the next gameplay frame either.
+            self._seen_customers = current
+            self._last_served_customer = None
+            return
+        served_now = self._last_served_customer
+        for cid in sorted(gone):
+            if cid == served_now:
+                # The served customer's departure has now been observed, so the
+                # exemption is spent. Keeping it would also exempt the *next*
+                # customer that reuses this slot id.
+                self._last_served_customer = None
+                continue
+            self.abandoned.append({
+                "customer": cid,
+                "t": round(self.clock.now(), 3),
+                "frame": self.metrics["frames"],
+            })
+            self.metrics["abandoned"] += 1
+            self.log("customer_abandoned", {"customer": cid,
+                                            "frame": self.metrics["frames"]})
+        self._seen_customers = current
+
+    def _gameplay_visible(self) -> bool:
+        """True when the current frame is gameplay rather than a menu/overlay."""
+        obs = self.observation
+        if obs is None:
+            return False
+        return bool(obs.customers) or bool(getattr(obs, "stations", None)) \
+            or self.entry_status in {"entry_confirmed", "not_required"}
+
     def _apply_shop_constraints(self) -> None:
         """Feed verified shop state into the planner, dropping stale readings.
 
@@ -464,12 +600,33 @@ class CookingAgent:
 
         Returns None when the round length is unknown, which makes the scheduler
         skip the "can this dish finish in time" check instead of inventing one.
+
+        A configured default is a *guess*, not a reading. Once such a guess has
+        been spent it degrades to `None` instead of `0.0`: the scheduler treats
+        0.0 as measured truth and stops starting jobs for the rest of the round,
+        which is what abandoned five stations in the 2026-11-23 live round while
+        the game still had ~30 s of countdown left. A verified reading
+        (`shop_state.round_seconds`) keeps hard-stopping at 0.0, because there
+        the round really is over.
+
+        When a `RoundClock` is attached it wins: it reads the game's own banner
+        bar, so its answer is a measurement rather than a prior. Only it may
+        report a measured `0.0` without a round-end overlay, because only it can
+        observe the bar drained and repainted.
         """
+        if self.round_clock is not None:
+            # A measured clock is strictly better evidence than any prior, so it
+            # short-circuits the estimate chain below. `None` here means the clock
+            # is genuinely unknown (unreadable bar, spent prior) and the scheduler
+            # must skip its time tests rather than refuse every dish.
+            return self.round_clock.remaining_seconds()
         seconds = None
+        measured = False
         if self.shop_state is not None:
             field = getattr(self.shop_state, "round_seconds", None)
             if field is not None and getattr(field, "usable", lambda *_: False)():
                 seconds = float(field.value)
+                measured = True
         if seconds is None:
             seconds = self.default_round_seconds
         if seconds is None:
@@ -479,7 +636,13 @@ class CookingAgent:
         if elapsed is None:
             return seconds
         spent = max(0.0, self.session_seconds - elapsed)
-        return max(0.0, seconds - spent)
+        remaining = max(0.0, seconds - spent)
+        if remaining <= 0.0 and not measured:
+            # The guess says the round should be over; the game disagrees (we are
+            # still observing gameplay). Report "unknown" so the scheduler falls
+            # back to its no-clock behaviour instead of refusing every job.
+            return None
+        return remaining
 
     # ------------------------------------------------------------------ loop
     def run(self, max_steps: int | None = None, realtime: bool = True) -> list[StepResult]:
@@ -500,11 +663,22 @@ class CookingAgent:
 
     def summary(self) -> dict[str, Any]:
         self.metrics["entry"] = self.entry_status
-        return {
+        out = {
             "state": self.state.value,
             "steps": self.steps,
             "metrics": dict(self.metrics),
             "pending_jobs": self.scheduler.pending_jobs(),
             "failures": dict(self.scheduler.failures),
+            "abandoned": list(self.abandoned),
             "transitions": [(round(t, 2), a.value, b.value, why) for t, a, b, why in self.transitions[-12:]],
         }
+        if self.recorder is not None:
+            rates = StageRates(
+                capture_fps=self.rates["capture"].rate(),
+                vision_fps=self.rates["vision"].rate(),
+                decision_fps=self.rates["decision"].rate(),
+                action_fps=self.rates["action"].rate(),
+            )
+            out["latency"] = self.recorder.report()
+            out["rates"] = rates.as_dict()
+        return out

@@ -53,7 +53,7 @@ Both are deliberate. Do not "fix" them.
 
 - **`EntryGate` returns `entry_confirmed` in dry-run without tapping anything**
   (`core/entry_gate.py:126`, `detail="dry run: no input sent"`). The status
-  reflects *detection*, not a landed tap. In dry-run it is never proof the
+  reflects _detection_, not a landed tap. In dry-run it is never proof the
   minigame was entered — verify by looking at the frames.
 - **`core/fryer_state.py` never emits `cooking` or `ready`,** and
   `core/countdown.py` is wired to nothing. Basket pixels are flat through the
@@ -87,7 +87,7 @@ cd ~/Projects/mlbb-cooking-agent
 2. Change the smallest thing that fixes the root cause, in the existing style.
    No drive-by refactors, no renames, no reformatting.
 3. Add or update a test that would fail without your change. Real-frame fixtures
-   live in `tests/fixtures/real/`; fakes live in the tests themselves.
+   live in `assets/fixtures/real/`; fakes live in the tests themselves.
 4. Run the full suite: `.venv/bin/python -m pytest -q`. Green on the tree you
    are about to commit — not on a tree from two edits ago.
 5. Report what changed, what you measured, and what you could not verify. Never

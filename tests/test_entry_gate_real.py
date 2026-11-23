@@ -1,6 +1,6 @@
 """Entry-gate tests against the real lobby screenshot from the phone.
 
-The recording used here (tests/fixtures/real) is untouched device output:
+The recording used here (assets/fixtures/real) is untouched device output:
 `lobby_01.png` is a 1612x720 frame of the event lobby with the yellow "Mulai"
 button, `button_mulai.png` is the harvested template, and a synthetic
 "minigame" frame simulates the screen after starting.
@@ -18,10 +18,10 @@ import pytest
 from core.entry_gate import EntryGate
 from core.screen_capture import diff_score, image_size
 from core.ticket_guard import TicketReading
-from core.types import FrameRecord, Point
+from core.types import FrameRecord
 from core.vision_engine import TemplateLibrary, VisionEngine
 
-FIXTURES = Path(__file__).parent / "fixtures" / "real"
+FIXTURES = Path(__file__).resolve().parents[1] / "assets" / "fixtures" / "real"
 
 
 class FakeController:
@@ -84,7 +84,7 @@ def test_entry_gate_taps_mulai_and_confirms(tmp_path):
     ctrl = FakeController()
     cap = FakeCapture([lobby, inside])
     gate = EntryGate(eng, ctrl, cap, config={"entry_post_tap_wait": 0.0},
-                     ticket_reader=lambda: TicketReading(1, 0.9))
+                     ticket_reader=lambda: TicketReading(1, 0.9, round_cost=1))
     result = gate.enter()
     assert result.status == "entry_confirmed"
     assert result.tapped
@@ -127,6 +127,34 @@ def test_entry_gate_refuses_unknown_or_zero_ticket(tmp_path, reading):
     result = gate.enter()
     assert result.status == "entry_failed"
     assert "unknown or zero" in result.detail
+    assert ctrl.taps == []
+
+
+def test_entry_gate_refuses_when_round_cost_is_unknown(tmp_path):
+    """A balance with no price cannot prove a round is affordable."""
+    eng = VisionEngine(_library(tmp_path), defaults={"use_grayscale": True})
+    lobby = (FIXTURES / "lobby_01.png").read_bytes()
+    ctrl = FakeController()
+    gate = EntryGate(eng, ctrl, FakeCapture([lobby]),
+                     config={"entry_post_tap_wait": 0.0},
+                     ticket_reader=lambda: TicketReading(43, 0.9, round_cost=None))
+    result = gate.enter()
+    assert result.status == "entry_failed"
+    assert "round cost unknown" in result.detail
+    assert ctrl.taps == []
+
+
+def test_entry_gate_refuses_when_balance_is_below_round_cost(tmp_path):
+    """The reported trap: a price must never be compared against itself."""
+    eng = VisionEngine(_library(tmp_path), defaults={"use_grayscale": True})
+    lobby = (FIXTURES / "lobby_01.png").read_bytes()
+    ctrl = FakeController()
+    gate = EntryGate(eng, ctrl, FakeCapture([lobby]),
+                     config={"entry_post_tap_wait": 0.0},
+                     ticket_reader=lambda: TicketReading(1, 0.9, round_cost=5))
+    result = gate.enter()
+    assert result.status == "entry_failed"
+    assert "below round cost" in result.detail
     assert ctrl.taps == []
 
 

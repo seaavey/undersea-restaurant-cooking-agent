@@ -25,7 +25,7 @@ from core.screen_capture import decode_png
 from core.types import Box
 from core.vision_engine import TemplateLibrary, VisionEngine
 
-FIXTURES = Path(__file__).parent / "fixtures" / "real"
+FIXTURES = Path(__file__).resolve().parents[1] / "assets" / "fixtures" / "real"
 MENU = Path(__file__).resolve().parents[1] / "assets" / "templates"
 
 # meter geometry measured from 4x/14x zooms of frame 006

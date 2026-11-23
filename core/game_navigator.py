@@ -47,7 +47,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .screen_capture import decode_png, diff_score
+from .geometry import CoordinateError, FrameMapper
+from .screen_capture import decode_png, diff_score, encode_png, frame_image
 from .types import Box, Point
 
 # --------------------------------------------------------------------- states
@@ -313,8 +314,25 @@ class GameNavigator:
         focus = self.focus_reader() or ""
         return PACKAGE in focus
 
-    def _save(self, png: bytes, tag: str) -> str:
+    def _save(self, png: Any, tag: str) -> str:
+        """Persist a frame as PNG for the audit trail.
+
+        Accepts bytes OR a decoded array. A streaming provider returns an empty
+        `png` with the pixels in `bgr`, so writing `png` blindly produced
+        0-byte screenshot files — an audit trail that looks present and proves
+        nothing. Arrays are encoded here (once, off the tick path).
+        """
         if not self.shot_dir:
+            return ""
+        if png is None:
+            return ""
+        if not isinstance(png, (bytes, bytearray)):
+            # A decoded array: encode it, or skip the shot rather than write junk.
+            try:
+                png = encode_png(png)
+            except Exception:
+                return ""
+        if not png:
             return ""
         self._shot_index += 1
         path = self.shot_dir / f"{self._shot_index:03d}_{tag}.png"
@@ -453,15 +471,19 @@ class GameNavigator:
         return True, ""
 
     # ------------------------------------------------------------- transition
-    def _wait_for_state(self, wanted: set[str], deadline: float,
-                        before_png: bytes | None = None) -> tuple[str, Any, bytes | None, dict]:
+    def _wait_for_state(self, wanted: set[str], deadline: float) -> tuple[str, Any, bytes | None, dict]:
         """Poll until the screen reaches one of `wanted`, or the deadline passes."""
         last_state, last_img, last_png, last_signals = "UNKNOWN", None, None, {}
         while self.clock() < deadline:
             if self._stop:
                 return "STOPPED", last_img, last_png, last_signals
             frame = self.capture.capture()
-            img = decode_png(frame.png)
+            # `frame_image`, not `decode_png(frame.png)`: a streaming provider
+            # (scrcpy) hands over pixels in `bgr` and leaves `png` empty, so
+            # decoding the bytes raised `!buf.empty()` on every frame. That made
+            # the scrcpy backend unusable for navigation while the ADB backend
+            # worked, and no offline test caught it.
+            img = frame_image(frame)
             state, signals = self.observe(img)
             last_state, last_img, last_png, last_signals = state, img, frame.png, signals
             if state in wanted:
@@ -469,9 +491,45 @@ class GameNavigator:
             self.sleep(self.poll_interval)
         return last_state, last_img, last_png, last_signals
 
+    def _map_tap_point(self, point: Point, frame_size: tuple[int, int],
+                       meta: dict | None) -> Point | None:
+        """Map a FRAME-space point onto display space, or refuse.
+
+        Returns the point unchanged when the frame already IS the display grid
+        (the ADB backend). When the backend declares `meta["display_size"]`, the
+        frame is a different grid — measured case: a 1600x720 stream for this
+        device's 1612x720 screen, because the MediaCodec encoder aligns width to
+        16. Tapping the raw frame centre there is a 6-12 px error, enough to miss
+        a small control.
+
+        None means the transform cannot be proven, and the caller must refuse the
+        tap. `FrameMapper` is fail-closed: it raises on an aspect mismatch
+        (cropping/letterboxing) rather than guessing a scale.
+        """
+        display = None
+        if isinstance(meta, dict):
+            display = meta.get("display_size")
+        width, height = frame_size
+        if display is None:
+            # No declaration: the frame is display space. Nothing to map.
+            return point
+        try:
+            dw, dh = int(display[0]), int(display[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if (width, height) == (dw, dh):
+            return point
+        try:
+            mapper = FrameMapper(width, height, dw, dh)
+            mapper.validate()
+            return mapper.map_point(point)
+        except CoordinateError:
+            return None
+
     def _tap_and_verify(self, signal: Signal, state_before: str, action: str,
                         reason: str, img, png: bytes,
-                        wanted: set[str], timeout: float | None = None) -> tuple[str, str]:
+                        wanted: set[str], timeout: float | None = None,
+                        meta: dict | None = None) -> tuple[str, str]:
         """Tap the centre of a matched box, then prove the transition."""
         height, width = img.shape[:2]
         ok, why = self._validate_tap(signal, img, width, height)
@@ -480,7 +538,7 @@ class GameNavigator:
                     confidence=signal.confidence, timestamp=time.time())
         step.signals = {k: v.confidence for k, v in
                         (self.observe(img)[1]).items()}
-        step.before_shot = self._save(png, f"{state_before.lower()}_{action}")
+        step.before_shot = self._save(png if png else img, f"{state_before.lower()}_{action}")
         if not ok:
             step.error = why
             self._steps.append(step)
@@ -489,24 +547,44 @@ class GameNavigator:
 
         point = self._resolve_tap_point(signal, width, height)
         assert point is not None
-        step.point = point.as_tuple()
+        # The matched box lives in FRAME space. If the frame is not the display
+        # grid (a 1600x720 stream for a 1612x720 screen), the raw centre is a
+        # few pixels off, and a control near an edge can miss entirely. Map it or
+        # refuse — never tap a frame-space coordinate on the real display.
+        mapped = self._map_tap_point(point, frame_size=(width, height), meta=meta)
+        if mapped is None:
+            step.error = "coordinate transform unproven; tap refused"
+            self._steps.append(step)
+            self.logger("navigator", {"action": action,
+                                      "refused": step.error})
+            return state_before, f"refused: {step.error}"
+        step.point = mapped.as_tuple()
         if self.dry_run:
             step.error = "dry run: no input sent"
             self._steps.append(step)
             return state_before, "dry run: no input sent"
 
-        self.controller.tap(point.x, point.y)
+        self.controller.tap(mapped.x, mapped.y)
         step.tapped = True
-        self.logger("navigator", {"action": action, "tap": point.as_tuple(),
+        self.logger("navigator", {"action": action, "tap": mapped.as_tuple(),
+                                  "frame_point": point.as_tuple(),
                                   "confidence": round(signal.confidence, 3)})
 
-        after_state, after_img, after_png, after_signals = self._wait_for_state(
-            wanted, self.clock() + (timeout or self.transition_timeout), png)
+        after_state, after_img, after_png, _ = self._wait_for_state(
+            wanted, self.clock() + (timeout or self.transition_timeout))
         step.state_after = after_state
-        step.changed = after_png is not None and diff_score(png, after_png) >= self.change_threshold
-        if after_png is not None:
-            step.diff = diff_score(png, after_png)
-            step.after_shot = self._save(after_png, f"{after_state.lower()}_{action}")
+        # Compare the IMAGES, not the PNG bytes. A streaming provider returns
+        # `png=b""` with the pixels in `bgr`, so `diff_score(png, after_png)`
+        # raised `!buf.empty()` from cv2.imdecode — and it did so *after* the tap
+        # had already been sent, crashing the run mid-transition. Pass arrays;
+        # `diff_score` accepts both.
+        before_img = img
+        if after_img is not None and before_img is not None:
+            step.diff = diff_score(before_img, after_img)
+            step.changed = step.diff >= self.change_threshold
+        if after_png is not None or after_img is not None:
+            step.after_shot = self._save(after_png if after_png else after_img,
+                                         f"{after_state.lower()}_{action}")
         self._steps.append(step)
 
         if after_state in wanted:
@@ -592,7 +670,7 @@ class GameNavigator:
                 continue
 
             frame = self.capture.capture()
-            img = decode_png(frame.png)
+            img = frame_image(frame)
             state, signals = self.observe(img)
 
             if state == GAMEPLAY_CONFIRMED:
@@ -620,7 +698,8 @@ class GameNavigator:
                     decline_sig, INVITE_POPUP, "DECLINE_INVITE",
                     "friend invite modal blocks the screen; decline via Tolak",
                     img, frame.png,
-                    {LOBBY, EVENT_MENU, UNDERSEA_RESTAURANT, "POPUP", GAMEPLAY_CONFIRMED, ROUND_END})
+                    {LOBBY, EVENT_MENU, UNDERSEA_RESTAURANT, "POPUP", GAMEPLAY_CONFIRMED, ROUND_END},
+                    meta=getattr(frame, "meta", None))
                 result.final_state = new_state
                 if note.startswith("refused") or new_state in {"STOPPED", "UNKNOWN"}:
                     result.status = "unknown_screen" if new_state == "UNKNOWN" else "failed"
@@ -653,7 +732,8 @@ class GameNavigator:
                     close_signal, "POPUP", "CLOSE_POPUP",
                     "event popup covers the lobby; its measured X is the only safe target",
                     img, frame.png,
-                    {LOBBY, EVENT_MENU, UNDERSEA_RESTAURANT, "POPUP", INVITE_POPUP, GAMEPLAY_CONFIRMED})
+                    {LOBBY, EVENT_MENU, UNDERSEA_RESTAURANT, "POPUP", INVITE_POPUP, GAMEPLAY_CONFIRMED},
+                    meta=getattr(frame, "meta", None))
                 result.final_state = new_state
                 if note.startswith("refused") or new_state == "STOPPED":
                     result.status, result.detail = "failed", note
@@ -671,7 +751,8 @@ class GameNavigator:
                     confirm_sig, ROUND_END, "CONFIRM_ROUND_END",
                     "round-end Tagihan clipboard matched; confirm to return to entry page",
                     img, frame.png,
-                    {UNDERSEA_RESTAURANT, EVENT_MENU, LOBBY, INVITE_POPUP, "POPUP"})
+                    {UNDERSEA_RESTAURANT, EVENT_MENU, LOBBY, INVITE_POPUP, "POPUP"},
+                    meta=getattr(frame, "meta", None))
                 result.final_state = new_state
                 if note.startswith("refused") or new_state in {"STOPPED", "UNKNOWN"}:
                     result.status = "unknown_screen" if new_state == "UNKNOWN" else "failed"
@@ -705,7 +786,8 @@ class GameNavigator:
                         result, sig, EVENT_MENU, action, reason, img, frame.png)
                 new_state, note = self._tap_and_verify(
                     sig, EVENT_MENU, action, reason, img, frame.png,
-                    {UNDERSEA_RESTAURANT, ENTRY_SCREEN, INVITE_POPUP, "POPUP", GAMEPLAY_CONFIRMED})
+                    {UNDERSEA_RESTAURANT, ENTRY_SCREEN, INVITE_POPUP, "POPUP", GAMEPLAY_CONFIRMED},
+                    meta=getattr(frame, "meta", None))
                 result.final_state = new_state
                 if new_state == EVENT_MENU:
                     if ((not signals["nav:event_resto"].passed or tapped_event_arrow)
@@ -742,7 +824,8 @@ class GameNavigator:
                     # a transition frame (loading fade, partially drawn page).
                     # Accepting it ended the wait early and reported a reached
                     # page as unknown_screen.
-                    {EVENT_MENU, UNDERSEA_RESTAURANT, "POPUP", INVITE_POPUP, GAMEPLAY_CONFIRMED})
+                    {EVENT_MENU, UNDERSEA_RESTAURANT, "POPUP", INVITE_POPUP, GAMEPLAY_CONFIRMED},
+                    meta=getattr(frame, "meta", None))
                 result.final_state = new_state
                 if new_state == UNDERSEA_RESTAURANT and not self.allow_ticket_spend:
                     result.status = "entry_ready"
@@ -790,7 +873,8 @@ class GameNavigator:
                     new_state, note = self._tap_and_verify(
                         signals["button:mulai"], UNDERSEA_RESTAURANT, "TAP_MULAI",
                         "ticket spend explicitly authorised by the caller",
-                        img, frame.png, {GAMEPLAY_CONFIRMED, ENTRY_SCREEN, INVITE_POPUP})
+                        img, frame.png, {GAMEPLAY_CONFIRMED, ENTRY_SCREEN, INVITE_POPUP},
+                        meta=getattr(frame, "meta", None))
                     result.final_state = new_state
                     if new_state == INVITE_POPUP:
                         continue

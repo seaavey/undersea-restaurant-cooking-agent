@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 TICKET_ICON_SPEC = (
-    "tests/fixtures/real/lobby_01.png",
+    "assets/fixtures/real/lobby_01.png",
     (1338, 10, 42, 46),
 )
 
@@ -30,9 +30,9 @@ HUD_DIGIT_SPECS: list[tuple[str, str, tuple[int, int, int, int], str]] = [
     ("1", "logs/capture/navigator/play09_state.png", (1252, 26, 9, 14), "cash 1011"),
     ("2", "logs/recordings/rec-20261122-124750/frames/000037.png", (1131, 26, 9, 14), "coins 725"),
     ("3", "logs/recordings/rec-20261122-124750/frames/000037.png", (1268, 26, 10, 15), "cash 133"),
-    ("4", "tests/fixtures/real/lobby_01.png", (1251, 26, 10, 14), "cash 4405"),
+    ("4", "assets/fixtures/real/lobby_01.png", (1251, 26, 10, 14), "cash 4405"),
     ("5", "logs/recordings/rec-20261122-124750/frames/000037.png", (1142, 26, 9, 15), "coins 725"),
-    ("6", "tests/fixtures/real/lobby_01.png", (1120, 26, 9, 15), "coins 660"),
+    ("6", "assets/fixtures/real/lobby_01.png", (1120, 26, 9, 15), "coins 660"),
     ("7", "logs/capture/navigator/play09_state.png", (1120, 26, 9, 15), "coins 790"),
     ("8", "logs/capture/navigator/20261122-204811/001_event_menu_OPEN_UNDERSEA.png", (1250, 25, 10, 14), "temp storage 3800"),
     ("9", "logs/capture/navigator/play09_state.png", (1131, 26, 9, 15), "coins 790"),
