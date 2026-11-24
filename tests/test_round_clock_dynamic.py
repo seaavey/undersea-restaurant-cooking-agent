@@ -25,6 +25,7 @@ from core.order_detector import GameObservation, OrderItem, OrderSlot, StationSl
 from core.recipe_engine import Recipe, RecipeBook, Step
 from core.round_clock import (
     BAR_FILL_FULL,
+    BAR_STALE_SECONDS,
     BAR_TRACK_X0,
     BAR_TRACK_X1,
     BAR_TRACK_Y0,
@@ -372,3 +373,81 @@ def test_fraction_to_remaining_needs_a_known_round_length():
     full = fraction_to_remaining(BAR_FILL_FULL, 120)
     assert full == pytest.approx(120.0, abs=1.0)
     assert fraction_to_remaining(0.0, 120) == pytest.approx(0.0, abs=1e-6)
+
+
+# ======================================================= static banner detection
+def test_a_bar_that_never_drains_stops_reporting_a_full_round():
+    """Measured 2026-11-24: 51/52 samples read 0.991 for the whole round.
+
+    The green mask in that build reads the banner fill behind the "120" text,
+    so the fraction never moves. A countdown that has not changed for
+    BAR_STALE_SECONDS is not a countdown; the clock must go UNKNOWN rather than
+    tell the scheduler it has a full 120 s left for the entire round.
+    """
+    clock = RoundClock(round_seconds=120, started_at=0.0)
+    still = _banner_frame(BAR_FILL_FULL)
+
+    first = clock.observe(still, now=0.0)
+    assert first.state is ClockState.MEASURED, "a single frame is still a reading"
+
+    assert clock.observe(still, now=5.0).state is ClockState.MEASURED
+    assert clock.observe(still, now=BAR_STALE_SECONDS - 1.0).state is ClockState.MEASURED
+
+    stale = clock.observe(still, now=BAR_STALE_SECONDS + 1.0)
+    assert stale.state is not ClockState.MEASURED, (
+        "an unchanged bar is not a measurement of remaining time"
+    )
+    assert stale.source == "elapsed_estimate"
+    assert stale.confidence < 0.5, "a prior must not carry a measurement's confidence"
+    assert stale.remaining is not None and stale.remaining < 120.0
+
+
+def test_a_stale_bar_falls_back_to_the_wall_clock_rather_than_a_full_round():
+    """The 2026-11-24 failure mode: a static bar froze the clock at 120 s.
+
+    Falling back to the elapsed-time prior is what makes the estimate decline,
+    so the scheduler can still reason about whether a dish finishes in time.
+    """
+    clock = RoundClock(round_seconds=120, started_at=0.0)
+    still = _banner_frame(BAR_FILL_FULL)
+
+    early = clock.observe(still, now=0.0)
+    assert early.state is ClockState.MEASURED
+
+    late = clock.observe(still, now=100.0)
+    assert late.state is ClockState.ESTIMATED
+    assert late.remaining is not None and late.remaining < 30.0, (
+        "a frozen bar must not keep claiming a full round at t=100 s"
+    )
+    assert clock.remaining_seconds() == pytest.approx(late.remaining)
+
+
+def test_a_bar_that_actually_drains_keeps_reporting_seconds():
+    """The guard must not punish a real countdown: fractions move every frame."""
+    clock = RoundClock(round_seconds=120, started_at=0.0)
+    for step in range(20):
+        now = float(step) * 5.0
+        fill = BAR_FILL_FULL * (1.0 - step / 25.0)
+        sample = clock.observe(_banner_frame(fill), now=now)
+        assert sample.state is ClockState.MEASURED, f"drained to {fill} at t={now}"
+        assert sample.remaining is not None
+
+
+def test_a_stale_reading_is_measured_again_once_the_bar_moves():
+    """A stale bar is not sticky: a bar that starts draining is trusted again."""
+    clock = RoundClock(round_seconds=120, started_at=0.0)
+    still = _banner_frame(BAR_FILL_FULL)
+    clock.observe(still, now=0.0)
+    assert clock.observe(still, now=BAR_STALE_SECONDS + 1.0).state is not ClockState.MEASURED
+
+    moved = clock.observe(_banner_frame(BAR_FILL_FULL * 0.6), now=BAR_STALE_SECONDS + 2.0)
+    assert moved.state is ClockState.MEASURED
+    assert moved.remaining is not None and 60 <= moved.remaining <= 80
+
+
+def test_without_a_timestamp_a_repeated_reading_is_not_called_stale():
+    """Absence of a duration is not evidence of a frozen bar."""
+    clock = RoundClock(round_seconds=120, started_at=0.0)
+    still = _banner_frame(BAR_FILL_FULL)
+    for _ in range(5):
+        assert clock.observe(still, now=None).state is ClockState.MEASURED

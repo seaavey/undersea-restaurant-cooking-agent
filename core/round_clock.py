@@ -85,6 +85,21 @@ BAR_COLLAPSED_BELOW = 0.05
 BAR_END_COLOUR_ABOVE = 0.15
 
 
+# A bar that has read the same fraction for this long while the round is still
+# running is not a countdown. Measured on the 2026-11-24 live round: 51 of 52
+# samples read fraction 0.991 / remaining 120.0 s over 116 s of a 120 s round,
+# and the same 0.991 appears in all nine gameplay captures in logs/. The green
+# mask covers the whole track there (215 of 219 columns, median V 64, no
+# left-anchored step), so what it reads is the banner fill behind the "120"
+# text, not a draining bar. Trusting it made round_remaining() report a full
+# 120 s for the entire round, which disables every "can this dish still finish"
+# test in the scheduler.
+BAR_STALE_SECONDS = 20.0
+#: Fractions closer than this are the same reading (the mask is quantised to
+#: whole columns, so a real drain of 1 column in a 219-wide track is 0.0046).
+BAR_STALE_EPSILON = 0.005
+
+
 class ClockState(str, Enum):
     """How well the remaining playable time is known."""
 
@@ -237,6 +252,9 @@ class RoundClock:
         self._last: ClockSample | None = None
         self._ended = False
         self._first_seen: float | None = clock_now
+        # Stale-bar tracking: the fraction last seen and when it last changed.
+        self._still_since: float | None = None
+        self._still_fill: float | None = None
 
     # ------------------------------------------------------------------ input
     def observe(self, img: np.ndarray | None, *, now: float | None = None,
@@ -266,7 +284,7 @@ class RoundClock:
                                      confidence=reading.confidence,
                                      source=reading.source, observed_at=now)
             return self._last
-        if reading.usable:
+        if reading.usable and not self._bar_is_stale(reading.fill, now):
             fill = reading.fill
             remaining = (fraction_to_remaining(fill, self.round_seconds)
                          if fill is not None else None)
@@ -296,6 +314,28 @@ class RoundClock:
         self._last = ClockSample(ClockState.UNKNOWN, None, confidence=0.0,
                                  source=reading.source, observed_at=now)
         return self._last
+
+    def _bar_is_stale(self, fill: float | None, now: float | None) -> bool:
+        """True when the mask keeps reading one unchanged fraction.
+
+        A real countdown drains continuously, so its fraction changes every
+        second or two. A reading that has not moved for BAR_STALE_SECONDS is a
+        static layer being measured as if it were a bar. Callers get UNKNOWN,
+        which makes the scheduler skip its time tests rather than believe a
+        full round is left.
+
+        `now=None` cannot measure a duration, so nothing is declared stale on
+        absence of evidence.
+        """
+        if fill is None:
+            return False
+        if self._still_fill is None or abs(fill - self._still_fill) >= BAR_STALE_EPSILON:
+            self._still_fill = fill
+            self._still_since = now
+            return False
+        if now is None or self._still_since is None:
+            return False
+        return (now - self._still_since) >= BAR_STALE_SECONDS
 
     def _elapsed_estimate(self, now: float | None) -> float | None:
         """Seconds left per the configured length, or None once it is spent.
