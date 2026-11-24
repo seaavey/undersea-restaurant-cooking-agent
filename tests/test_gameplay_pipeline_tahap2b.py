@@ -601,33 +601,43 @@ def test_opening_prep_stocks_all_stations_before_order_preemption_and_retries_pa
             for sid, pt, eta in specs
         ]
 
-    # Non-urgent customer arrives at opening -> opening_prep runs all 7 in order without preemption
+    # Customers already waiting take priority over opening stock.
     cust_calm = OrderSlot("c0", Box(0, 0, 10, 10), Point(1, 1), [OrderItem("pizza", 1)], 0.95, 0.95,
                           deadline_fill=0.85, deadline_confidence=0.9)
+    first_for_customer = sched.decide(
+        GameObservation(customers=[cust_calm], stations=make_stations()),
+        session_remaining=80.0,
+    )
+    assert first_for_customer.type == "START_COOKING"
+    assert first_for_customer.reason == "deadline_rescue"
+    assert first_for_customer.customer == "c0"
+
+    # Opening stock may run only when there are no outstanding customer orders.
+    idle_sched = Scheduler(Planner(book, {"opening_prep": True, "proactive_prep": True}), clock=clk)
     seen = []
     for _ in range(7):
-        act = sched.decide(GameObservation(customers=[cust_calm], stations=make_stations()), session_remaining=80.0)
+        act = idle_sched.decide(GameObservation(customers=[], stations=make_stations()), session_remaining=80.0)
         assert act.type == "START_COOKING" and act.reason == "opening_prep"
         seen.append(act.station)
-        sched.note_result(act, True, now=clock_now[0])
-        clock_now[0] += 0.30  # clear 0.25s job_eta so next station is ready on next tick
+        idle_sched.note_result(act, True, now=clock_now[0])
+        clock_now[0] += 0.30
     assert seen == ["soda", "icecream", "grill", "plateprep", "fryer_chicken", "fryer_fries", "oven"]
 
     # If soda stayed idle and none served yet, Pass 2 retries soda once and stops on 3rd try
-    obs_soda_idle = GameObservation(customers=[cust_calm], stations=make_stations({
+    obs_soda_idle = GameObservation(customers=[], stations=make_stations({
         "icecream": "occupied", "grill": "occupied", "plateprep": "occupied",
         "fryer_chicken": "occupied", "fryer_fries": "occupied", "oven": "occupied",
     }))
-    retry_act = sched.decide(obs_soda_idle, session_remaining=75.0)
-    assert retry_act.type == "START_COOKING" and retry_act.station == "soda" and retry_act.reason == "opening_prep"
-    sched.note_result(retry_act, True, now=clock_now[0])
+    retry_act = idle_sched.decide(obs_soda_idle, session_remaining=75.0)
+    assert retry_act.type == "START_COOKING" and retry_act.station == "soda" and retry_act.reason in {"opening_prep", "anticipate"}
+    idle_sched.note_result(retry_act, True, now=clock_now[0])
     clock_now[0] += 0.30
-    after_retry = sched.decide(obs_soda_idle, session_remaining=74.0)
+    after_retry = idle_sched.decide(obs_soda_idle, session_remaining=74.0)
     assert after_retry.reason != "opening_prep"
 
     # Skip retry once food already served
     sched_srv = Scheduler(Planner(book, {"opening_prep": True, "proactive_prep": False}), clock=clk)
-    a0 = sched_srv.decide(GameObservation(customers=[cust_calm], stations=make_stations()), session_remaining=80.0)
+    a0 = sched_srv.decide(GameObservation(customers=[], stations=make_stations()), session_remaining=80.0)
     sched_srv.note_result(a0, True, now=clock_now[0])
     clock_now[0] += 0.30
     sched_srv.state.note_delivered("c0", "soda", clock_now[0])

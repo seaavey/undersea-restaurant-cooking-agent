@@ -306,9 +306,18 @@ class Planner:
         if best_serve is not None:
             return best_serve
 
-        # 2.5 Opening full-fill: initialize all stations at round start before normal order
-        # preemption, yielding only if a waiting customer's deadline bar is critically low.
-        if self.opening_prep and (session_remaining is None or session_remaining > 15.0):
+        # Opening stock is background work. If customers already wait, cook for
+        # their most urgent missing dish before filling stations speculatively.
+        # Starting only one targeted job still preserves multi-station capacity
+        # without letting a full opening burst monopolize the round.
+        has_outstanding_orders = any(
+            entry.outstanding > state.delivered_count(customer.id, entry.food)
+            for customer in obs.customers
+            for entry in customer.items
+            if self._food_available(entry.food)
+        )
+        if self.opening_prep and not has_outstanding_orders \
+                and (session_remaining is None or session_remaining > 15.0):
             opening = self._opening_action(obs, state, now, session_remaining)
             if opening is not None:
                 return opening

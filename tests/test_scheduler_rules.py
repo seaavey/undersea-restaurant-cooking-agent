@@ -142,6 +142,17 @@ def test_duplicate_serve_is_suppressed_by_window():
 
 
 # ------------------------------------------------------------------ urgency
+def test_ready_customer_is_served_before_background_opening_prep():
+    p = Planner(book(recipe("burger")), {"opening_prep": True})
+    observation = obs([customer("c1")], [station("grill")])
+    observation.ready_items = ["burger"]
+
+    action = p.plan(observation, WorldState(), now=0.0, deadline_hint={"c1": 950.0})
+
+    assert action.type == "SERVE_CUSTOMER"
+    assert action.customer == "c1"
+
+
 def test_most_urgent_customer_is_served_first():
     p = Planner(book(recipe("burger")))
     observation = obs([customer("c1"), customer("c2")], [])
