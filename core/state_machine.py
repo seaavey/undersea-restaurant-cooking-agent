@@ -417,6 +417,7 @@ class CookingAgent:
             payload = execution.as_dict() if hasattr(execution, "as_dict") else {"raw": str(execution)}
             if action.type == "SERVE_CUSTOMER" and self._serve_results:
                 payload["serve_results"] = self._serve_results
+                payload["ready_sources"] = self._log_ready_sources()
             self.log("action", {"result": payload})
 
             if self._actions_since_resync >= self.max_actions_before_resync:
@@ -465,6 +466,32 @@ class CookingAgent:
         if action.type in {"WAIT", "REOBSERVE"}:
             self.log("decide", {"action": action.as_dict()})
         return action
+
+    def _log_ready_sources(self) -> dict[str, list[list[int]]]:
+        """What the detector believed was on the counter, for one serve action.
+
+        Recorded next to the drags so a round log can answer a question the
+        current logs cannot: was a source point dragged a second time because
+        the detector still reported it, or because the planner reused a point
+        after it was consumed?
+
+        This is instrumentation only — nothing reads it back, and it changes no
+        decision. The 2026-11-24 rounds showed one soda source used 7 times and
+        still verifying, so a blanket "never reuse a source" guard would be
+        wrong; the data has to come first.
+        """
+        obs = self.observation
+        sources = getattr(obs, "ready_sources", None) or {}
+        out: dict[str, list[list[int]]] = {}
+        for food, points in sources.items():
+            pairs = []
+            for point in points:
+                try:
+                    pairs.append(list(point.as_tuple()))
+                except AttributeError:
+                    pairs.append([int(point[0]), int(point[1])])
+            out[str(food)] = pairs
+        return out
 
     def _serve_targets(self, action: Action,
                        execution: Any | None = None) -> list[tuple[str, str | None]]:

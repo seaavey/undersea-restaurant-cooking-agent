@@ -450,3 +450,37 @@ def test_one_tick_counts_every_customer_in_the_batch():
     assert scheduler.state.delivered == {"c0": {"burger": 1}, "c1": {"burger": 1}}
     assert agent._last_served_customers == {"c0", "c1"}
 
+
+
+def test_a_serve_action_logs_the_sources_the_detector_reported():
+    """Instrumentation: a round log must show what was on the counter.
+
+    Without it a repeated source point is indistinguishable from a consumed
+    one, which is exactly the question the 2026-11-24 rounds could not answer
+    (one soda source was dragged 7 times and still verified, so a blanket
+    "never reuse a source" guard would be wrong).
+    """
+    agent = agent_with(GameObservation(customers=[]), GameObservation(customers=[]))
+    agent.observation = ready_obs([customer("c0", [("soda", 1)])],
+                                  {"soda": [(258, 367)],
+                                   "pizza": [(754, 559), (754, 612)]})
+
+    logged = agent._log_ready_sources()
+
+    assert logged == {"soda": [[258, 367]], "pizza": [[754, 559], [754, 612]]}
+
+
+def test_logging_sources_never_changes_a_decision():
+    """It is instrumentation: the same observation must plan identically."""
+    observation = ready_obs(
+        [customer("c0", [("burger", 1)]), customer("c1", [("burger", 1)])],
+        {"burger": [(1115, 570), (1305, 565)]},
+    )
+    agent = agent_with(GameObservation(customers=[]), GameObservation(customers=[]))
+    agent.observation = observation
+    before = planner().plan(observation, WorldState(), now=0.0)
+
+    agent._log_ready_sources()
+    after = planner().plan(observation, WorldState(), now=0.0)
+
+    assert (before.type, before.params) == (after.type, after.params)
