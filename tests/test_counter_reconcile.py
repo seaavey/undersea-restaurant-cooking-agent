@@ -26,7 +26,22 @@ from core.counter_reconcile import (
 from core.score_reader import ROW_Y, read_results_panel
 
 REPO = Path(__file__).resolve().parents[1]
-REAL_LOG = REPO / "logs" / "play_round_events-20261123-182401-73173.jsonl"
+
+
+def _round_log(name: str) -> Path:
+    """Locate a saved round log in either layout.
+
+    Run artefacts moved into per-kind subdirectories (`logs/rounds/`). Logs
+    written before that move still sit in the `logs/` root, and both are
+    gitignored, so neither layout is guaranteed to exist on a fresh clone.
+    """
+    for candidate in (REPO / "logs" / "rounds" / name, REPO / "logs" / name):
+        if candidate.exists():
+            return candidate
+    return REPO / "logs" / "rounds" / name       # absent: caller's skipif fires
+
+
+REAL_LOG = _round_log("play_round_events-20261123-182401-73173.jsonl")
 REAL_END_FRAME = REPO / "logs" / "capture" / "navigator" / "20261123-182403" / \
     "003_round_end_CONFIRM_ROUND_END.png"
 REAL_PLAY_FRAME = REPO / "logs" / "capture" / "navigator" / "20261123-182403" / \

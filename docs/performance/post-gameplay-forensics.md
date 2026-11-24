@@ -26,14 +26,14 @@ label on each claim says how strongly it is supported.
 
 | Source | Path | Size | Integrity | Status |
 | --- | --- | ---: | --- | --- |
-| Round event log | `logs/play_round_events-20261123-182401-73173.jsonl` | 211 KB, 1215 lines | every line parses as JSON; 0 corrupt | **VALID — primary** |
+| Round event log | `logs/rounds/play_round_events-20261123-182401-73173.jsonl` | 211 KB, 1215 lines | every line parses as JSON; 0 corrupt | **VALID — primary** |
 | Run report | `logs/bench/live-round/round1-evidence.json` | 1.2 KB | valid JSON | **VALID** |
-| Session text log | `logs/session-20261123-182401.log` | 32 KB | valid, monotonic timestamps | **VALID** |
+| Session text log | `logs/sessions/session-20261123-182401.log` | 32 KB | valid, monotonic timestamps | **VALID** |
 | First gameplay frame | `logs/capture/navigator/20261123-182403/002_gameplay_confirmed_TAP_MULAI.png` | 983 KB | decodes 1612x720 | **VALID** |
 | Round-end frame | `logs/capture/navigator/20261123-182403/003_round_end_CONFIRM_ROUND_END.png` | 994 KB | decodes 1612×720 | **VALID** |
 | Entry / post-end frames | `…/001_undersea_restaurant_TAP_MULAI.png`, `…/004_undersea_restaurant_CONFIRM_ROUND_END.png` | 1.5 MB ea. | decode | **VALID (not informational)** |
 | Round-end capture | `logs/capture/play_round_end.png` | 897 KB | decodes | **VALID** |
-| Attempt 1 event log | `logs/play_round_events-20261123-181614-70666.jsonl` | **62 bytes** | 1 record only (`run_start`) | **INSUFFICIENT** |
+| Attempt 1 event log | `logs/rounds/play_round_events-20261123-181614-70666.jsonl` | **62 bytes** | 1 record only (`run_start`) | **INSUFFICIENT** |
 | Mid-round video | — | — | no recording exists | **MISSING** |
 | Per-frame vision dumps | — | — | never written | **MISSING** |
 | Ground-truth food labels | — | — | never captured | **MISSING** |
@@ -435,7 +435,7 @@ exactly once.
 
 ### D4 — No durable record of a dispatched gesture (**VERIFIED, fixed**)
 
-**Reproduction.** Attempt 1 (`logs/play_round_events-20261123-181614-70666.jsonl`)
+**Reproduction.** Attempt 1 (`logs/rounds/play_round_events-20261123-181614-70666.jsonl`)
 is **62 bytes — a single `run_start` record** — despite having tapped `Mulai` and
 purchased a round. The process died ~1 s after the tap inside the post-tap verify
 path. Nothing durable said "a ticketed gesture was sent", so the ticket could not
@@ -581,8 +581,8 @@ cd ~/Projects/mlbb-cooking-agent
 .venv/bin/python -m pytest -rs -q
 ```
 
-Evidence artifacts (gitignored): `logs/play_round_events-20261123-182401-73173.jsonl`,
-`logs/session-20261123-182401.log`, `logs/bench/live-round/round1-evidence.json`,
+Evidence artifacts (gitignored): `logs/rounds/play_round_events-20261123-182401-73173.jsonl`,
+`logs/sessions/session-20261123-182401.log`, `logs/bench/live-round/round1-evidence.json`,
 `logs/capture/navigator/20261123-182403/`, `logs/capture/play_round_end.png`.
 
 ## 15. Git

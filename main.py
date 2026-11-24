@@ -60,7 +60,7 @@ def setup_logging(config) -> tuple[logging.Logger, Path]:
     log_dir = config.resolve_path(config.get("logging.dir"))
     log_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    log_path = log_dir / f"session-{stamp}.log"
+    log_path = log_subdir(log_dir, "session") / f"session-{stamp}.log"
     logger = logging.getLogger("cooking")
     logger.setLevel(getattr(logging, str(config.get("logging.level", "INFO")).upper(), logging.INFO))
     logger.handlers.clear()
@@ -96,6 +96,27 @@ class JsonlLog:
 
     def close(self) -> None:
         self._fh.close()
+
+
+# Run artefacts live in one subdirectory per kind so a 40-entry `logs/` root
+# does not mix three different journals with two reports. The timestamp and pid
+# stay in the file name: a date-only name would let two runs on the same day
+# truncate each other, which is the exact bug `JsonlLog(new_run=True)` exists to
+# prevent.
+LOG_SUBDIRS = {
+    "session": "sessions",      # human-readable run log
+    "events": "runs",           # `main.py run` decision log (events.jsonl)
+    "round": "rounds",          # play_round_events-<stamp>-<pid>.jsonl
+    "journal": "journals",      # action_journal-<stamp>-<pid>.jsonl
+    "report": "reports",        # navigator_report.json / play_report.json
+}
+
+
+def log_subdir(log_dir: Path, kind: str) -> Path:
+    """Resolve (and create) the per-kind subdirectory under the logging root."""
+    sub = log_dir / LOG_SUBDIRS[kind]
+    sub.mkdir(parents=True, exist_ok=True)
+    return sub
 
 
 def _build_kitchen_detector(config, logger) -> KitchenDetector | None:
@@ -557,7 +578,8 @@ def cmd_run(config, args, logger) -> int:
         config = config.with_overrides({"runtime": {"dry_run": False}})
     elif dry_run:
         config = config.with_overrides({"runtime": {"dry_run": True}})
-    jsonl = JsonlLog(config.resolve_path(config.get("logging.dir")) / "events.jsonl", new_run=True)
+    jsonl = JsonlLog(log_subdir(config.resolve_path(config.get("logging.dir")), "events")
+                     / "events.jsonl", new_run=True)
     runner = Runner(config, args, logger, jsonl)
     try:
         code = runner.run()
@@ -657,8 +679,9 @@ def cmd_navigate(config, args, logger) -> int:
     report["device"] = {"serial": info.serial, "model": info.model}
     print(json.dumps(report, indent=2, default=str))
     log_dir = config.resolve_path(config.get("logging.dir"))
-    (log_dir / "navigator_report.json").write_text(json.dumps(report, indent=2, default=str),
-                                                   encoding="utf-8")
+    report_dir = log_subdir(log_dir, "report")
+    (report_dir / "navigator_report.json").write_text(json.dumps(report, indent=2, default=str),
+                                                      encoding="utf-8")
     logger.info("navigator: status=%s final=%s", result.status, result.final_state)
     return 0 if result.status in {"entry_ready", "reached"} else 1
 
@@ -731,11 +754,12 @@ def cmd_play(config, args, logger) -> int:
     # in the same second from truncating each other's file.
     stamp = time.strftime("%Y%m%d-%H%M%S")
     run_id = f"{stamp}-{os.getpid()}"
-    run_path = log_dir / f"play_round_events-{run_id}.jsonl"
+    round_dir = log_subdir(log_dir, "round")
+    run_path = round_dir / f"play_round_events-{run_id}.jsonl"
     bump = 1
     while run_path.exists():
         bump += 1
-        run_path = log_dir / f"play_round_events-{run_id}-{bump}.jsonl"
+        run_path = round_dir / f"play_round_events-{run_id}-{bump}.jsonl"
     round_jsonl = JsonlLog(run_path, new_run=True)
 
     recipes = RecipeBook(config.resolve_path(config.get("recipes.dir"))).load()
@@ -745,7 +769,7 @@ def cmd_play(config, args, logger) -> int:
     # Durable pre-dispatch journal: a crash after an irreversible gesture must
     # leave evidence that the input may have been sent, instead of the round
     # being unaccountable from the run's own artifacts.
-    journal = ActionJournal(log_dir / f"action_journal-{run_id}.jsonl")
+    journal = ActionJournal(log_subdir(log_dir, "journal") / f"action_journal-{run_id}.jsonl")
     executor = ActionExecutor(controller, capture, profile, guard=guard,
                               config=config.section("runtime"),
                               anchors=Runner._anchors(profile),
@@ -932,8 +956,8 @@ def cmd_play(config, args, logger) -> int:
 
     report = res.as_dict()
     report["device"] = {"serial": info.serial, "model": info.model}
-    (log_dir / "play_report.json").write_text(json.dumps(report, indent=2, default=str),
-                                              encoding="utf-8")
+    (log_subdir(log_dir, "report") / "play_report.json").write_text(
+        json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(json.dumps(report, indent=2, default=str))
     logger.info("play: status=%s rounds=%d", res.status, res.rounds_played)
     return 0 if res.status in {"dry_run", "completed_no_tickets", "completed_max_rounds", "no_tickets"} else 1

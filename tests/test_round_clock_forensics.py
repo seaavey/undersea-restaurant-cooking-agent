@@ -1,9 +1,9 @@
 """Regression tests for the 2026-11-23 live round forensics.
 
 Each test encodes a defect measured on
-``logs/play_round_events-20261123-182401-73173.jsonl`` and the frames saved in
-``logs/capture/navigator/20261123-182403/``. Evidence and reasoning live in
-``docs/performance/post-gameplay-forensics.md``.
+``logs/rounds/play_round_events-20261123-182401-73173.jsonl`` and the frames
+saved in ``logs/capture/navigator/20261123-182403/``. Evidence and reasoning
+live in ``docs/performance/post-gameplay-forensics.md``.
 
 These are synthetic reproductions of the *observed state transitions*, never a
 replay of real gameplay pixels: the round was captured as a decision log plus

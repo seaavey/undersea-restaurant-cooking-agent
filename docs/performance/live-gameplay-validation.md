@@ -5,9 +5,9 @@ ticket. Attempt 1 crashed after the tap and forfeited that round; attempt 2
 played a complete round to the round-end screen.**
 
 Every number here comes from
-`logs/play_round_events-20261123-182401-73173.jsonl` (1215 events) and the run's
-captured report, both produced by the run itself. Nothing is estimated. Where a
-number does not exist, it says so.
+`logs/rounds/play_round_events-20261123-182401-73173.jsonl` (1215 events) and
+the run's captured report, both produced by the run itself. Nothing is
+estimated. Where a number does not exist, it says so.
 
 ---
 
@@ -216,9 +216,10 @@ sed -i 's/^  backend: scrcpy/  backend: adb/' config.yaml
 ```
 
 Evidence artifacts (gitignored):
-`logs/play_round_events-20261123-182401-73173.jsonl`,
+`logs/rounds/play_round_events-20261123-182401-73173.jsonl`,
 `logs/bench/live-round/round1-evidence.json`,
-`logs/capture/navigator/20261123-182403/`, `logs/session-20261123-182401.log`.
+`logs/capture/navigator/20261123-182403/`,
+`logs/sessions/session-20261123-182401.log`.
 
 ## 11. Git
 

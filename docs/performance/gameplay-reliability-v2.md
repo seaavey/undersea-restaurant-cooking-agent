@@ -486,12 +486,12 @@ throughout; no reset, stash, clean or checkout was performed.
 ## N. Evidence artifacts (gitignored)
 
 ```
-logs/play_round_events-20261123-192550-125650.jsonl   1260 events
-logs/action_journal-20261123-192550-125650.jsonl      267 records, 0 unresolved
+logs/rounds/play_round_events-20261123-192550-125650.jsonl    1260 events
+logs/journals/action_journal-20261123-192550-125650.jsonl    267 records, 0 unresolved
 logs/capture/play_round_end.png                       round-end results card
 logs/capture/play_round_score.png                     6x crop of "Item yang Disajikan" = 45
-logs/session-20261123-192550.log
-logs/play_report.json                                 tickets 46 -> 45
+logs/sessions/session-20261123-192550.log
+logs/reports/play_report.json                                tickets 46 -> 45
 ```
 
 ---

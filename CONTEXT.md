@@ -299,8 +299,9 @@ approval on `10608373C6104128` (tickets progressed `47 → 43`):
 3. With user approval (spends 1 ticket), run **Live Trial #5**:
    `.venv/bin/python main.py play --live --yes --max-rounds 1` to benchmark
    `recreate_on_serve` + `raw_screencap` + JEV skip + obs cache and inspect
-   `logs/session-*.log` + `logs/actions-*.jsonl` for remaining bottlenecks
-   toward `90%+` order completion (minimal fleeing customers).
+   `logs/sessions/session-*.log` + `logs/rounds/play_round_events-*.jsonl` for
+   remaining bottlenecks toward `90%+` order completion (minimal fleeing
+   customers).
 
 ---
 
