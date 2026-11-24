@@ -104,6 +104,11 @@ class CookingAgent:
         self._prefetched_observation: GameObservation | None = None
         self._last_serve_card_gone: bool = False
         self._serve_outcome: str | None = None
+        # Per-target verdicts for the last serve action. A batch serve fills one
+        # entry per customer; the counters are incremented from these, not from
+        # the action, so a three-customer batch is three serves.
+        self._serve_results: list[dict[str, Any]] = []
+        self._serve_confirmed: list[tuple[str, str | None]] = []
         # Customers seen in the previous frame. A card that vanishes without the
         # agent serving it is an abandoned order (the user's "customer kabur"),
         # which no metric counted before.
@@ -114,7 +119,9 @@ class CookingAgent:
         self.round_clock = None
         self._clock_sample = None
         self.abandoned: list[dict[str, Any]] = []
-        self._last_served_customer: str | None = None
+        # Customers this agent just served. Their card disappearing is a
+        # delivery, not a walk-out. A set because one batch can serve three.
+        self._last_served_customers: set[str] = set()
         self.transitions: list[tuple[float, State, State, str]] = []
         # Per-tick latency instrumentation. `recorder` is optional so callers that
         # do not benchmark (every existing test, the navigator) pay nothing.
@@ -341,6 +348,8 @@ class CookingAgent:
             ok = bool(getattr(execution, "ok", False))
             self._last_serve_card_gone = False
             self._serve_outcome = None
+            self._serve_results = []
+            self._serve_confirmed = []
             serve_unchanged = (
                 action.type == "SERVE_CUSTOMER"
                 and not ok
@@ -358,30 +367,39 @@ class CookingAgent:
                         execution.ok = False
                     if hasattr(execution, "error"):
                         execution.error = note
+            serve_targets: list[tuple[str, str | None]] = []
             if action.type == "SERVE_CUSTOMER":
-                self.metrics["serve_planned"] += 1
-                self.metrics["serve_dispatched"] += int(bool(getattr(execution, "dispatched", False)))
-                if self._serve_outcome == "probable_success":
-                    self.metrics["serve_probable"] += 1
-                elif self._serve_outcome == "confirmed_success":
-                    self.metrics["serve_confirmed"] += 1
-                elif self._serve_outcome == "expired":
-                    self.metrics["serve_expired"] += 1
-                elif self._serve_outcome == "confirmed_failure":
-                    self.metrics["serve_failed"] += 1
-                else:
-                    self.metrics["serve_unknown"] += 1
-            self.scheduler.note_result(action, ok, now=self.clock.now())
-            if ok and action.type == "SERVE_CUSTOMER" and action.customer:
+                serve_targets = self._serve_targets(action, execution)
+                # One counter per dish handed over, not per action: a batch of
+                # three is three planned serves and can be three proofs.
+                self.metrics["serve_planned"] += len(serve_targets)
+                self.metrics["serve_dispatched"] += (
+                    len(serve_targets) if getattr(execution, "dispatched", False) else 0
+                )
+                if not self._serve_results:
+                    self.metrics["serve_unknown"] += len(serve_targets)
+                for result in self._serve_results:
+                    bucket = {
+                        "probable_success": "serve_probable",
+                        "confirmed_success": "serve_confirmed",
+                        "expired": "serve_expired",
+                        "confirmed_failure": "serve_failed",
+                    }.get(result["outcome"], "serve_unknown")
+                    self.metrics[bucket] += 1
+                    if result["ok"]:
+                        self._serve_confirmed.append((result["customer"], result["item"]))
+            self.scheduler.note_result(action, ok, now=self.clock.now(),
+                                       served=self._serve_confirmed if action.type == "SERVE_CUSTOMER" else None)
+            if ok and action.type == "SERVE_CUSTOMER":
                 # Remember who we just served: their card disappearing is a
                 # delivery, not an abandoned order.
-                self._last_served_customer = action.customer
+                self._last_served_customers.update(c for c, _ in self._serve_confirmed)
             if ok and action.type == "SERVE_CUSTOMER" and self._last_serve_card_gone and action.customer:
                 st = getattr(self.scheduler, "state", None)
                 if st is not None:
                     st.served.pop(action.customer, None)
                     st.delivered.pop(action.customer, None)
-            if ok and action.type == "SERVE_CUSTOMER" and self._serve_outcome == "probable_success":
+            if ok and action.type == "SERVE_CUSTOMER" and self._serve_confirmed:
                 self._prefetched_frame = getattr(execution, "after_frame", None)
                 self._prefetched_observation = self.observation
             if action.type in {"WAIT", "REOBSERVE"}:
@@ -393,10 +411,13 @@ class CookingAgent:
             if ok:
                 self.metrics["verified"] += 1
                 if action.type == "SERVE_CUSTOMER":
-                    self.metrics["served"] += 1
+                    self.metrics["served"] += len(self._serve_confirmed)
             else:
                 self.metrics["failed_actions"] += 1
-            self.log("action", {"result": execution.as_dict() if hasattr(execution, "as_dict") else str(execution)})
+            payload = execution.as_dict() if hasattr(execution, "as_dict") else {"raw": str(execution)}
+            if action.type == "SERVE_CUSTOMER" and self._serve_results:
+                payload["serve_results"] = self._serve_results
+            self.log("action", {"result": payload})
 
             if self._actions_since_resync >= self.max_actions_before_resync:
                 self._actions_since_resync = 0
@@ -445,20 +466,97 @@ class CookingAgent:
             self.log("decide", {"action": action.as_dict()})
         return action
 
+    def _serve_targets(self, action: Action,
+                       execution: Any | None = None) -> list[tuple[str, str | None]]:
+        """(customer, item) pairs this action claims to serve, in dispatch order.
+
+        The executor's `attempted` list wins because it records what was really
+        dragged (a refused batch attempts nothing). Falling back to the action's
+        own parameters keeps stub executors in tests working.
+        """
+        attempted = getattr(execution, "attempted", None) if execution is not None else None
+        if attempted:
+            pairs = [(str(entry.get("customer")), entry.get("item"))
+                     for entry in attempted
+                     if isinstance(entry, dict) and entry.get("customer")]
+            if pairs:
+                return pairs
+        serves = (action.params or {}).get("serves")
+        if isinstance(serves, list):
+            pairs = [(str(serve.get("customer")), serve.get("item"))
+                     for serve in serves
+                     if isinstance(serve, dict) and serve.get("customer")]
+            if pairs:
+                return pairs
+        return [(action.customer, action.item)] if action.customer else []
+
+    def _classify_serves(self, targets: list[tuple[str, str | None]], deltas: list) -> list[dict[str, Any]]:
+        """One verdict per customer, never one verdict for the whole batch."""
+        from .action_verification import ServeOutcome, classify_serve
+
+        results: list[dict[str, Any]] = []
+        for customer, item in targets:
+            verification = classify_serve(customer, item, deltas)
+            results.append({
+                "customer": customer,
+                "item": item,
+                "ok": verification.outcome is ServeOutcome.PROBABLE_SUCCESS,
+                "outcome": verification.outcome.value,
+                "reason": verification.reason,
+                "evidence": verification.evidence,
+            })
+        return results
+
+    @staticmethod
+    def _serve_note(results: list[dict[str, Any]]) -> str:
+        """A single reason for the action, without inventing a batch verdict."""
+        if len(results) == 1:
+            return str(results[0]["reason"])
+        done = sum(1 for result in results if result["ok"])
+        missed = [f"{r['customer']}: {r['reason']}" for r in results if not r["ok"]]
+        if not missed:
+            return f"{done}/{len(results)} served"
+        return f"{done}/{len(results)} served; " + "; ".join(missed)
+
+    def _log_serve_verify(self, action: Action, results: list[dict[str, Any]],
+                          deltas: list, source: str) -> None:
+        deltas_view = [(d.customer, d.consumed(), d.card_gone) for d in deltas]
+        for result in results:
+            self.log("serve_verify", {"customer": result["customer"],
+                                      "item": result["item"],
+                                      "ok": result["ok"], "reason": result["reason"],
+                                      "source": source, "outcome": result["outcome"],
+                                      "evidence": result["evidence"],
+                                      "batch_size": len(results),
+                                      "deltas": deltas_view})
+        self._serve_outcome = results[0]["outcome"] if len(results) == 1 else (
+            "probable_success" if any(r["ok"] for r in results) else "unknown"
+        )
+
+    def _adopt_after(self, after: GameObservation, frame: Any) -> None:
+        """Use the verified frame as this tick's observation (no re-capture)."""
+        self.observation = after
+        self._prefetched_frame = frame
+        self._prefetched_observation = after
+        self._last_serve_card_gone = False
+
     def _confirm_serve(self, action: Action, execution: Any | None = None) -> tuple[bool, str]:
         """Re-read the post-action frame without overstating its evidence.
 
         `serve_outcome` distinguishes item-count changes from ambiguous card
         disappearance. This path has no independent game-score signal, so it
         cannot promote a count decrease to confirmed success or infer expiration.
+        A batch is classified per customer: one card's decrease never stands in
+        for another card's missing evidence.
         """
-        from .action_verification import (
-            ServeOutcome, classify_serve, diff_cards,
-        )
+        from .action_verification import diff_cards
 
         before = self.observation
         if before is None:
             return False, "no observation before serve"
+        targets = self._serve_targets(action, execution)
+        if not targets:
+            return False, "no serve target on the action"
 
         exec_after = getattr(execution, "after_frame", None) if execution is not None else None
         checked_after_frame = False
@@ -470,24 +568,14 @@ class CookingAgent:
                 return False, f"serve verification failed: {exc}"
             deltas = diff_cards(before.customers, after.customers)
             self.metrics["serve_verification_checks"] += 1
-            verification = classify_serve(action.customer or "", action.item, deltas)
-            ok, reason = verification.outcome is ServeOutcome.PROBABLE_SUCCESS, verification.reason
-            self._serve_outcome = verification.outcome.value
-            self.log("serve_verify", {"customer": action.customer, "item": action.item,
-                                      "ok": ok, "reason": reason, "source": "after_frame",
-                                      "outcome": verification.outcome.value,
-                                      "evidence": verification.evidence,
-                                      "deltas": [(d.customer, d.consumed(), d.card_gone) for d in deltas]})
-            if ok:
-                if verification.evidence == "item_count_decreased":
-                    self.observation = after
-                    self._prefetched_frame = exec_after
-                    self._prefetched_observation = after
-                    self._last_serve_card_gone = False
-                    self._serve_outcome = "probable_success"
-                return ok, reason
-            if verification.evidence == "card_disappeared":
-                return False, reason
+            results = self._classify_serves(targets, deltas)
+            self._serve_results = results
+            self._log_serve_verify(action, results, deltas, source="after_frame")
+            if any(result["ok"] for result in results):
+                self._adopt_after(after, exec_after)
+                return True, self._serve_note(results)
+            if all(result["evidence"] == "card_disappeared" for result in results):
+                return False, self._serve_note(results)
             time.sleep(0.20)
         if checked_after_frame:
             self.metrics["serve_verification_checks"] += 1
@@ -499,30 +587,21 @@ class CookingAgent:
         deltas = diff_cards(before.customers, after.customers)
         self.metrics["serve_verification_checks"] += 1
         self.metrics["serve_verification_retries"] += int(checked_after_frame)
-        verification = classify_serve(action.customer or "", action.item, deltas)
-        ok, reason = verification.outcome is ServeOutcome.PROBABLE_SUCCESS, verification.reason
-        self._serve_outcome = verification.outcome.value
-        self.log("serve_verify", {"customer": action.customer, "item": action.item,
-                                  "ok": ok, "reason": reason, "source": "recapture",
-                                  "outcome": verification.outcome.value,
-                                  "evidence": verification.evidence,
-                                  "deltas": [(d.customer, d.consumed(), d.card_gone) for d in deltas]})
+        results = self._classify_serves(targets, deltas)
+        self._serve_results = results
+        self._log_serve_verify(action, results, deltas, source="recapture")
+        ok = any(result["ok"] for result in results)
         if ok:
-            self.observation = after
-            self._prefetched_frame = after_frame
-            self._prefetched_observation = after
-            self._last_serve_card_gone = any(
-                d.customer == (action.customer or "") and d.card_gone for d in deltas
-            )
-        return ok, reason
+            self._adopt_after(after, after_frame)
+        return ok, self._serve_note(results)
 
     def _track_customer_exits(self) -> None:
         """Count customers whose card vanished without this agent serving them.
 
         A served customer's card also disappears, so exit alone is not evidence
-        of abandonment: the id must not be the one we just served. Both cases
-        remove the card, which is why the served id is cleared here before the
-        comparison.
+        of abandonment: the id must not be one this agent just served. Both cases
+        remove the card, which is why the served ids are cleared here before the
+        comparison. A batch serve can exempt several customers at once.
 
         Only real gameplay frames are counted. The entry page, the round-end
         overlay and any frame where the gameplay clock is absent show no cards at
@@ -540,15 +619,14 @@ class CookingAgent:
             # cannot tell who left, so it must not survive to exempt a reused id
             # on the next gameplay frame either.
             self._seen_customers = current
-            self._last_served_customer = None
+            self._last_served_customers.clear()
             return
-        served_now = self._last_served_customer
         for cid in sorted(gone):
-            if cid == served_now:
+            if cid in self._last_served_customers:
                 # The served customer's departure has now been observed, so the
                 # exemption is spent. Keeping it would also exempt the *next*
                 # customer that reuses this slot id.
-                self._last_served_customer = None
+                self._last_served_customers.discard(cid)
                 continue
             self.abandoned.append({
                 "customer": cid,

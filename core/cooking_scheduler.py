@@ -245,6 +245,10 @@ class Planner:
         self.deadline_margin = float(cfg.get("min_deadline_margin_seconds", 1.2))
         self.max_parallel_orders = int(cfg.get("max_parallel_orders", 4))
         self.serve_dedupe_window = float(cfg.get("serve_dedupe_window_seconds", 4.0))
+        # How many customers one SERVE_CUSTOMER action may hand food to. The
+        # detector already reads all three cards from one frame; batching keeps
+        # the third customer from waiting through two extra captures.
+        self.max_serves_per_batch = max(1, int(cfg.get("max_serves_per_batch", 3)))
         self.retry_backoff_seconds = float(cfg.get("retry_backoff_seconds", 12.0))
         self.opening_prep = bool(cfg.get("opening_prep", False))
         self.opening_urgent_deadline = float(cfg.get("opening_urgent_deadline", 0.35))
@@ -559,9 +563,21 @@ class Planner:
     def _pick_serve(self, obs: GameObservation, state: WorldState, now: float,
                     deadlines: dict[str, float] | None = None,
                     session_remaining: float | None = None) -> Action | None:
-        """Serve the most urgent customer whose dish is already ready."""
+        """Hand ready food to every customer that can be served right now.
+
+        One action carries the whole batch (`params["serves"]`): the executor
+        drags each pair and verifies them together. Ordering is most-urgent
+        first, and each customer gets at most one serve per batch, because the
+        batch is verified from a single after-frame and a second drag to the
+        same card cannot be checked in between.
+        """
         deadlines = deadlines or {}
+        serves: list[dict[str, Any]] = []
+        allocated: dict[str, int] = {}
+        first_confidence = 1.0
         for customer in sorted(obs.customers, key=lambda c: (deadlines.get(c.id, 1e9), c.id)):
+            if len(serves) >= self.max_serves_per_batch:
+                break
             if not customer.items:
                 continue
             if state.recently_served(customer.id, now, self.serve_dedupe_window):
@@ -573,19 +589,51 @@ class Planner:
                     continue
                 if not self._food_available(entry.food):
                     continue
-                if any(canonical_item(ready) == entry.food for ready in obs.ready_items):
-                    key = f"SERVE_CUSTOMER:{customer.id}:{entry.food}"
-                    if state.is_blocked(key, now):
-                        continue
-                    params = (
-                        {"skip_recreate": True}
-                        if session_remaining is not None and session_remaining < 4.0
-                        else {}
-                    )
-                    return Action("SERVE_CUSTOMER", target_id=customer.id, customer=customer.id,
-                                  item=entry.food, reason="serve_ready", priority=2,
-                                  confidence=customer.confidence, params=params)
-        return None
+                is_ready, source = self._next_ready_source(obs, entry.food, allocated)
+                if not is_ready:
+                    continue
+                key = f"SERVE_CUSTOMER:{customer.id}:{entry.food}"
+                if state.is_blocked(key, now):
+                    continue
+                allocated[entry.food] = allocated.get(entry.food, 0) + 1
+                if not serves:
+                    first_confidence = customer.confidence
+                serves.append({"customer": customer.id, "item": entry.food,
+                               "source": source})
+                break
+        if not serves:
+            return None
+        first = serves[0]
+        params: dict[str, Any] = {}
+        if session_remaining is not None and session_remaining < 4.0:
+            params["skip_recreate"] = True
+        if len(serves) > 1:
+            params["serves"] = serves
+        return Action("SERVE_CUSTOMER", target_id=first["customer"], customer=first["customer"],
+                      item=first["item"], reason="serve_ready", priority=2,
+                      confidence=first_confidence, params=params)
+
+    @staticmethod
+    def _next_ready_source(obs: GameObservation, food: str,
+                           allocated: dict[str, int]) -> tuple[bool, tuple[int, int] | None]:
+        """Claim the next visible unit of `food`, or say there is none.
+
+        `ready_sources` holds one point per finished dish on the counter, so the
+        list length is the number of units that can be picked up. A dish the
+        detector marks ready without a point can still be served once through
+        the calibrated anchor, but never twice: the second drag would lift air.
+        """
+        used = allocated.get(food, 0)
+        for name in (food, canonical_item(food)):
+            points = (obs.ready_sources or {}).get(name)
+            if points:
+                if used >= len(points):
+                    return False, None
+                return True, points[used].as_tuple()
+        if used > 0:
+            return False, None
+        ready = any(canonical_item(item) == food for item in obs.ready_items)
+        return ready, None
 
     def _orders_by_urgency(self, obs: GameObservation, deadlines: dict[str, float]) -> list[tuple[OrderSlot, str]]:
         """(customer, food) pairs, most urgent first, deterministic order."""
@@ -757,7 +805,8 @@ class Scheduler:
             self.history = self.history[-200:]
         return action
 
-    def note_result(self, action: Action, ok: bool, now: float | None = None) -> None:
+    def note_result(self, action: Action, ok: bool, now: float | None = None,
+                    served: list[tuple[str, str | None]] | None = None) -> None:
         now = now or self.clock.now()
         if ok:
             self.failures.pop(action.key(), None)
@@ -778,8 +827,15 @@ class Scheduler:
                 )
                 for sid in sids:
                     self.state.clear_job(sid)
-            if action.type == "SERVE_CUSTOMER" and action.customer:
-                self.state.note_delivered(action.customer, action.item, now)
+            if action.type == "SERVE_CUSTOMER":
+                # A batch only books the customers the card evidence confirmed;
+                # the rest stay outstanding and are retried on the next tick.
+                pairs = served if served is not None else (
+                    [(action.customer, action.item)] if action.customer else []
+                )
+                for customer, item in pairs:
+                    if customer:
+                        self.state.note_delivered(customer, item, now)
         else:
             self.failures[action.key()] = self.failures.get(action.key(), 0) + 1
 

@@ -21,7 +21,7 @@ def _machine(customer_ids: list[str], served: str | None) -> CookingAgent:
     m.entry_status = "entry_confirmed"
     m.clock = SimpleNamespace(now=lambda: 1.0)
     m.log = lambda *a, **k: None
-    m._last_served_customer = served
+    m._last_served_customers = {served} if served else set()
     m.observation = SimpleNamespace(customers=[SimpleNamespace(id=c) for c in customer_ids],
                                     stations=[])
     m._seen_customers = {"slot_0", "slot_1"}
@@ -39,7 +39,7 @@ def test_served_exemption_is_cleared_after_the_departure_is_seen():
     """The id is not exempt forever: a reused id must count as abandoned."""
     m = _machine(["slot_1"], served="slot_0")
     m._track_customer_exits()
-    assert m._last_served_customer is None, "the exemption must be spent"
+    assert m._last_served_customers == set(), "the exemption must be spent"
 
     # A new customer appears in the slot the served one occupied, then leaves
     # without being served. That departure is a real abandonment.
@@ -69,7 +69,7 @@ def test_exemption_is_cleared_when_the_frame_stops_showing_gameplay():
     m.observation = SimpleNamespace(customers=[], stations=[])
     m._track_customer_exits()
     assert m.abandoned == [], "a screen-class change must not count departures"
-    assert m._last_served_customer is None, "the exemption must not survive the reset"
+    assert m._last_served_customers == set(), "the exemption must not survive the reset"
 
 
 def test_unserved_departure_is_counted():

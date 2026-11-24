@@ -31,6 +31,9 @@ runtime:
   serve_gesture: drag         # tap | drag
   drag_duration_ms: 280
   recreate_on_serve: true
+  # Batch serve: one action drags every ready dish to its customer, then verifies
+  # the batch once. 3 drags in one adb call replaces 3 round trips + 3 captures.
+  serve_batch_gap_seconds: 0.15
   tap_sequence_delay_seconds: 0.12
   tap_sequence_same_point_delay_seconds: 0.28
 
@@ -110,6 +113,10 @@ scheduling:
   min_deadline_margin_seconds: 1.2
   max_parallel_orders: 4
   serve_dedupe_window_seconds: 1.2
+  # Customers one SERVE_CUSTOMER action may hand food to. The detector reads all
+  # three cards in one frame; serving them one per tick cost ~2.4 s each and the
+  # third often left first (2026-11-23 round: 20 abandoned).
+  max_serves_per_batch: 3
   opening_prep: true
   proactive_prep: true
   # Backoff after the same action failed twice; released early when a new

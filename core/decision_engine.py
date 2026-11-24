@@ -128,6 +128,11 @@ class DecisionEngine:
     def _ambiguity_of(self, observation, deterministic: Action) -> str | None:
         if deterministic.reason in {"anticipate", "opening_prep"}:
             return None
+        serves = (deterministic.params or {}).get("serves")
+        if isinstance(serves, list) and len(serves) > 1:
+            # The batch already names every customer it will serve, so there is
+            # no "which one first" question left for Jev to answer.
+            return None
         customers = [c for c in observation.customers if c.item]
         if deterministic.type == "SERVE_CUSTOMER":
             same_item = [

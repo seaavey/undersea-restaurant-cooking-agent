@@ -81,6 +81,34 @@ def test_a_suppressed_gesture_is_not_counted_as_a_dispatch():
     )
 
 
+def test_a_refused_batch_is_planned_but_not_dispatched():
+    """A safety refusal never reaches the device, so it is not a dispatch."""
+    r = CounterReconciler()
+    r.on_event("action", {
+        "action": {"type": "SERVE_CUSTOMER", "customer": "c0", "item": "burger",
+                   "params": {"serves": [{"customer": "c0", "item": "burger"},
+                                         {"customer": "c1", "item": "soda"}]}},
+        "ok": False, "error": "drag path crosses forbidden region", "dispatched": False,
+    })
+
+    assert r.counters.planned == 2
+    assert r.counters.dispatched == 0
+    assert r.counters.verified_fail == 0, (
+        "a refused gesture did not fail at the game; it never happened"
+    )
+
+
+def test_a_record_without_a_dispatched_field_still_counts_as_dispatched():
+    """Logs written before `dispatched` existed must keep their baseline."""
+    r = CounterReconciler()
+    r.on_event("action", {"action": {"type": "SERVE_CUSTOMER", "customer": "c0",
+                                     "item": "burger"},
+                          "ok": False, "error": "target region unchanged (delta 0.3)"})
+
+    assert r.counters.dispatched == 1
+    assert r.counters.verified_fail == 1
+
+
 def test_a_retry_is_a_second_check_not_a_second_serve():
     r = CounterReconciler()
     r.on_event("action", _action())

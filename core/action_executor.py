@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import inspect
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from .cooking_scheduler import Action
@@ -72,9 +72,17 @@ class ExecutionResult:
     dispatch_seconds: float = 0.0
     #: Wall time of settle + post-action capture + region verification.
     verify_seconds: float = 0.0
+    #: One entry per gesture actually attempted: customer, item, source, target.
+    #: A batch serve lists every pair it dragged; a single serve lists one.
+    #: Empty for actions that send no gesture.
+    attempted: list[dict[str, Any]] = field(default_factory=list)
+    #: Items whose post-serve recreation was NOT sent because a batch carries
+    #: drags only. Nothing replays these taps later: the field exists so a round
+    #: log can tell "no recreate was needed" from "recreate was skipped".
+    recreate_skipped: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "action": self.action.as_dict(),
             "ok": self.ok,
             "changed": self.changed,
@@ -86,6 +94,11 @@ class ExecutionResult:
             "attempts": self.attempts,
             "dispatched": self.dispatched,
         }
+        if self.attempted:
+            out["attempted"] = self.attempted
+        if self.recreate_skipped:
+            out["recreate_skipped"] = self.recreate_skipped
+        return out
 
 
 class SafetyGuard:
@@ -149,6 +162,9 @@ class ActionExecutor:
         self.serve_gesture = str(cfg.get("serve_gesture", "tap")).lower()
         self.drag_duration_ms = int(cfg.get("drag_duration_ms", 600))
         self.recreate_on_serve = bool(cfg.get("recreate_on_serve", False))
+        # Gap between the drags of one batch serve. The drag itself is ~0.28 s;
+        # this only lets the game register one hand-over before the next starts.
+        self.serve_batch_gap = max(0.0, float(cfg.get("serve_batch_gap_seconds", 0.15)))
         self.tap_sequence_delay = max(0.05, float(cfg.get("tap_sequence_delay_seconds", 0.12)))
         same_raw = cfg.get("tap_sequence_same_point_delay_seconds")
         self.tap_sequence_same_point_delay: float | None = (
@@ -161,6 +177,9 @@ class ActionExecutor:
         self.journal = journal
         self._journal_seq = 0
         self._last: tuple[Point, float, tuple] | None = None
+        # Identity of the last batch plan + when it was sent, for the same
+        # duplicate window the single path applies to one gesture.
+        self._last_batch: tuple[frozenset, float] | None = None
         self._in_flight: set[str] = set()
         self.log: list[ExecutionResult] = []
         self.tap_log_writer: Callable[[dict[str, Any]], None] | None = None
@@ -291,6 +310,9 @@ class ActionExecutor:
         if action.type in {"WAIT", "REOBSERVE"}:
             return ExecutionResult(action=action, ok=True, changed=False, duration=0.0,
                                    error="" if action.type == "WAIT" else "reobserve")
+        batch = self._serve_batch(action)
+        if batch:
+            return self._execute_serve_batch(action, batch, obs_view, frame, start)
         key = action.key()
         if key in self._in_flight:
             return ExecutionResult(action=action, ok=False, changed=False, duration=0.0,
@@ -438,11 +460,18 @@ class ActionExecutor:
             if self.journal is not None:
                 self.journal.note_verified(action_id, action.type, verified=ok,
                                            reason=note, changed=changed)
+            attempted = (
+                [{"customer": action.customer, "item": action.item,
+                  "source": source.as_tuple() if source else None,
+                  "target": point.as_tuple()}]
+                if action.type == "SERVE_CUSTOMER" else []
+            )
             res = ExecutionResult(action=action, ok=ok, changed=changed, point=point,
                                   duration=time.monotonic() - start, error="" if ok else note,
                                   after_frame=after, dispatched=True,
                                   dispatch_seconds=dispatch_seconds,
-                                  verify_seconds=verify_seconds)
+                                  verify_seconds=verify_seconds,
+                                  attempted=attempted)
             self.log.append(res)
             return res
         except Exception as exc:  # noqa: BLE001 - surface as failed action
@@ -454,6 +483,198 @@ class ActionExecutor:
                 self.journal.note_dispatch_uncertain(action_id, action.type,
                                                      error=str(exc))
             res = ExecutionResult(action=action, ok=False, changed=False, point=point,
+                                  duration=time.monotonic() - start, error=str(exc))
+            self.log.append(res)
+            return res
+        finally:
+            self._in_flight.discard(key)
+            if len(self.log) > 500:
+                self.log = self.log[-250:]
+
+    # ------------------------------------------------------- batch serving
+    def _serve_batch(self, action: Action) -> list[dict[str, Any]]:
+        """The multi-customer serve list this action carries, if any.
+
+        Only drag serving is batched: a tap cannot name which finished dish it
+        picks up, so it keeps the one-target path. A single-target action also
+        keeps the old path byte-for-byte.
+        """
+        if action.type != "SERVE_CUSTOMER" or self.serve_gesture != "drag":
+            return []
+        serves = (action.params or {}).get("serves")
+        if not isinstance(serves, list) or len(serves) < 2:
+            return []
+        return [s for s in serves if isinstance(s, dict) and s.get("customer")]
+
+    def _execute_serve_batch(self, action: Action, serves: list[dict[str, Any]],
+                             obs_view: dict[str, Any] | None,
+                             frame: Any | None, start: float) -> ExecutionResult:
+        """Drag every ready dish to its customer, then verify the batch once.
+
+        The 2026-11-23 round spent a full post-gesture capture + detection per
+        customer, so three serves took ~7 s and the third customer often left
+        first. One gesture burst and one verification pass removes that serial
+        cost without claiming any more than the per-card evidence already did.
+        """
+        view = obs_view or {}
+        cards = {c.get("id"): c for c in view.get("customers", [])}
+        width, height, mapper = self._target_space(frame, view)
+        plan: list[dict[str, Any]] = []
+        used_sources: set[tuple[int, int]] = set()
+        used_customers: set[str] = set()
+        try:
+            # The single-target path checks the action's text before resolving
+            # a point; a batch carries its items inside `serves`, so every entry
+            # must be checked here or the forbidden-word guard never sees them.
+            texts = [action.item or "", action.customer or "", action.station or ""]
+            for serve in serves:
+                texts.extend((str(serve.get("item") or ""), str(serve.get("customer") or "")))
+            self.guard.check_text(*texts)
+            if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+                raise GuardError("screen dimensions unavailable; gesture refused")
+            for serve in serves:
+                customer = str(serve.get("customer"))
+                item = serve.get("item")
+                if customer in used_customers:
+                    # One card, one after-frame: a second drag to the same
+                    # customer cannot be checked separately, so drop it like a
+                    # reused plate instead of double-booking one card change.
+                    continue
+                card = cards.get(customer)
+                if card and card.get("tap"):
+                    target = Point.from_any(card["tap"])
+                elif f"customer:{customer}" in self.anchors:
+                    target = self.anchors[f"customer:{customer}"]
+                else:
+                    raise GuardError(f"no point known for customer {customer!r}")
+                source = (Point.from_any(serve["source"]) if serve.get("source")
+                          else self._serve_source(view, item=item))
+                if source is None:
+                    raise GuardError(f"no ready source known for {item!r}")
+                if source.as_tuple() in used_sources:
+                    # Two drags cannot lift the same plate: the first one takes
+                    # it. Dropping the duplicate beats a blind second drag.
+                    continue
+                used_sources.add(source.as_tuple())
+                used_customers.add(customer)
+                plan.append({"customer": customer, "item": item,
+                             "source": source, "target": target})
+            if not plan:
+                raise GuardError("no distinct ready source for any serve in the batch")
+            signature = frozenset((e["customer"], e["item"], e["source"].as_tuple(),
+                                   e["target"].as_tuple()) for e in plan)
+            previous_batch = self._last_batch
+            if previous_batch is not None and previous_batch[0] == signature and \
+                    (time.monotonic() - previous_batch[1]) < self.dedupe_window:
+                # The single path refuses an identical gesture inside the same
+                # window; a batch must too, or a burst whose verification failed
+                # can be re-sent milliseconds later and lift the same plates
+                # twice. The whole plan is the identity: a different pair set is
+                # a different gesture.
+                res = ExecutionResult(action=action, ok=False, changed=False, duration=0.0,
+                                      error="duplicate tap suppressed")
+                self.log.append(res)
+                return res
+            if mapper is not None and not mapper.identical:
+                mapper.validate()
+                for entry in plan:
+                    entry["source"] = mapper.map_point(entry["source"])
+                    entry["target"] = mapper.map_point(entry["target"])
+            for entry in plan:
+                self.guard.check_point(entry["source"], width, height)
+                self.guard.check_point(entry["target"], width, height)
+                if any(_segment_intersects_box(entry["source"], entry["target"], box)
+                       for box in self.profile.scaled_forbidden(width, height)):
+                    raise GuardError("drag path crosses forbidden region")
+        except (GuardError, CoordinateError) as exc:
+            res = ExecutionResult(action=action, ok=False, changed=False,
+                                  duration=time.monotonic() - start, error=str(exc))
+            self.log.append(res)
+            return res
+
+        # A batch sends drags only; interleaving the configured recreate taps
+        # would be a gesture nobody has recorded. Nothing replays them on a later
+        # tick (the station keeps its own refill path), so the honest label is
+        # "skipped", and it is reported instead of silently dropped.
+        skipped: list[str] = []
+        if self.recreate_on_serve and not (action.params or {}).get("skip_recreate"):
+            for entry in plan:
+                item = entry["item"]
+                if item not in skipped and self._serve_recreate_sequence(view, item):
+                    skipped.append(item)
+
+        key = action.key()
+        self._in_flight.add(key)
+        action_id = self._journal_id(action, key)
+        dispatched = False
+        try:
+            if frame is None:
+                frame = self.capture.capture()
+            self.guard.allow_tap()
+            if self.journal is not None:
+                # One intent for the action: a crash mid-burst leaves every
+                # serve's fate unknown, which is exactly what this record says.
+                self.journal.note_intent(action_id, action.type,
+                                         point=plan[0]["target"].as_tuple(),
+                                         gesture_kind="drag_sequence",
+                                         serves=len(plan))
+            moves = [(e["source"].x, e["source"].y, e["target"].x, e["target"].y)
+                     for e in plan]
+            gesture_started = time.monotonic()
+            if hasattr(self.controller, "drag_sequence"):
+                self.controller.drag_sequence(moves, int(self.drag_duration_ms),
+                                              delay_s=self.serve_batch_gap)
+                gesture = "drag_sequence"
+            else:
+                for index, (sx, sy, tx, ty) in enumerate(moves):
+                    if index and self.serve_batch_gap > 0:
+                        time.sleep(self.serve_batch_gap)
+                    self.controller.drag(sx, sy, tx, ty, int(self.drag_duration_ms))
+                gesture = "drag"
+            dispatched = True
+            dispatch_seconds = time.monotonic() - gesture_started
+            last = plan[-1]
+            self._last = (last["target"], time.monotonic(),
+                          (action.type, action.target_id, last["customer"], None, last["item"]))
+            self._last_batch = (signature, time.monotonic())
+            if self.journal is not None:
+                self.journal.note_dispatched(action_id, action.type, ok=True,
+                                             gesture=gesture,
+                                             dispatch_seconds=round(dispatch_seconds, 3),
+                                             serves=len(plan))
+            if self.tap_log_writer:
+                self.tap_log_writer({
+                    "action": action.as_dict(),
+                    "point": plan[0]["target"].as_tuple(),
+                    "source": plan[0]["source"].as_tuple(),
+                    "gesture": gesture,
+                    "moves": [[e["source"].as_tuple(), e["target"].as_tuple()] for e in plan],
+                })
+            verify_started = time.monotonic()
+            time.sleep(max(self.settle, 0.25))
+            after = self.capture.capture()
+            ok, changed, note = self._verify(action, obs_view, frame, after)
+            verify_seconds = time.monotonic() - verify_started
+            if self.journal is not None:
+                self.journal.note_verified(action_id, action.type, verified=ok,
+                                           reason=note, changed=changed)
+            res = ExecutionResult(
+                action=action, ok=ok, changed=changed, point=plan[0]["target"],
+                duration=time.monotonic() - start, error="" if ok else note,
+                after_frame=after, dispatched=True,
+                dispatch_seconds=dispatch_seconds, verify_seconds=verify_seconds,
+                attempted=[{"customer": e["customer"], "item": e["item"],
+                            "source": e["source"].as_tuple(),
+                            "target": e["target"].as_tuple()} for e in plan],
+                recreate_skipped=skipped,
+            )
+            self.log.append(res)
+            return res
+        except Exception as exc:  # noqa: BLE001 - surface as failed action
+            if self.journal is not None and dispatched:
+                self.journal.note_dispatch_uncertain(action_id, action.type, error=str(exc))
+            res = ExecutionResult(action=action, ok=False, changed=False,
+                                  point=plan[0]["target"],
                                   duration=time.monotonic() - start, error=str(exc))
             self.log.append(res)
             return res
@@ -521,10 +742,18 @@ class ActionExecutor:
                     if station.get("id") == action.station and station.get("box"):
                         return Box.from_any(station["box"])
             return None
-        if action.type == "SERVE_CUSTOMER" and action.customer:
-            for customer in view.get("customers", []):
-                if customer.get("id") == action.customer and customer.get("box"):
-                    return Box.from_any(customer["box"])
+        if action.type == "SERVE_CUSTOMER":
+            served = [str(s["customer"]) for s in (action.params or {}).get("serves") or []
+                      if isinstance(s, dict) and s.get("customer")]
+            if not served and action.customer:
+                served = [action.customer]
+            boxes = [
+                Box.from_any(customer["box"])
+                for customer in view.get("customers", [])
+                if customer.get("id") in served and customer.get("box")
+            ]
+            if boxes:
+                return Box.bounding(boxes)
             return None
         if action.type == "SELECT_INGREDIENT" and action.item:
             key = f"ingredient:{action.item}"

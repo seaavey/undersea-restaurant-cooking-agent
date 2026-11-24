@@ -189,6 +189,33 @@ def test_drag_and_tap_sequence_batches_swipe_and_recreate_taps_in_one_shell_call
     assert "sleep 0.280" in res_dry.command[-1]
 
 
+def test_drag_sequence_batches_every_swipe_in_one_shell_call():
+    runner = FakeRunner()
+    ctrl = AdbController(serial="R58M", runner=runner)
+    res = ctrl.drag_sequence([(1115, 570, 601, 241), (256, 367, 721, 241)], duration_ms=280,
+                             delay_s=0.15)
+    assert res.ok
+    assert len(runner.calls) == 1
+    assert runner.calls[-1] == [
+        "-s", "R58M", "shell",
+        "input swipe 1115 570 601 241 280; sleep 0.150; input swipe 256 367 721 241 280",
+    ]
+
+
+def test_drag_sequence_single_move_uses_single_swipe():
+    runner = FakeRunner()
+    ctrl = AdbController(serial="R58M", runner=runner)
+    res = ctrl.drag_sequence([(10, 20, 30, 40)], duration_ms=250, delay_s=0.15)
+    assert res.ok
+    assert runner.calls[-1] == ["-s", "R58M", "shell", "input", "swipe", "10", "20", "30", "40", "250"]
+
+
+def test_drag_sequence_rejects_empty_moves():
+    ctrl = AdbController(serial="x", runner=FakeRunner(), dry_run=True)
+    with pytest.raises(ValueError):
+        ctrl.drag_sequence([])
+
+
 def test_screencap_raw_bgr_parses_16_byte_and_12_byte_android_headers_and_rejects_png():
     import struct
     import numpy as np

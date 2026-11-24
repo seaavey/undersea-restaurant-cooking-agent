@@ -35,6 +35,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "block_transactions": True,
         "serve_gesture": "tap",
         "drag_duration_ms": 600,
+        "serve_batch_gap_seconds": 0.15,
     },
     "vision": {
         "confidence_threshold": 0.78,
@@ -87,6 +88,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "scheduling": {
         "min_deadline_margin_seconds": 1.2,
         "max_parallel_orders": 4,
+        "max_serves_per_batch": 3,
         "retry_backoff_seconds": 12.0,
         "deadline_abandon_below": 0.05,
     },

@@ -153,18 +153,43 @@ class CounterReconciler:
         atype = action.get("type") or action.get("action", {}).get("type")
         if atype != "SERVE_CUSTOMER":
             return
-        self.counters.planned += 1
+        # A batch serve is one action but several hand-overs; the counters stay
+        # in "dishes served" units, so the batch size is the increment.
+        serves = (action.get("params") or {}).get("serves") or []
+        targets = [s for s in serves if isinstance(s, dict) and s.get("customer")] or [action]
+        count = len(targets)
+        self.counters.planned += count
         ok = record.get("ok")
         err = str(record.get("error") or "")
         if err == "duplicate tap suppressed":
-            self.counters.suppressed += 1
+            self.counters.suppressed += count
             return
-        self.counters.dispatched += 1
+        if record.get("dispatched") is False:
+            # A refusal (forbidden word, geometry, unmapped point, no distinct
+            # ready source) never reaches the device, so it is planned but not
+            # dispatched and it did not fail *at the game*. Only an explicit
+            # False excludes a record: logs written before `dispatched` existed
+            # have no key at all, and treating missing as False would silently
+            # rewrite the historical baseline.
+            return
+        self.counters.dispatched += count
+        verdicts = record.get("serve_results") or []
+        if verdicts:
+            # Per-customer evidence beats the action-level verdict: a batch can
+            # prove two cards and leave the third ambiguous.
+            for verdict in verdicts:
+                if verdict.get("ok"):
+                    self.counters.verified_ok += 1
+                    self.ledger.note_serve(verdict.get("customer"))
+                else:
+                    self.counters.verified_fail += 1
+            return
         if ok is True:
-            self.counters.verified_ok += 1
-            self.ledger.note_serve(action.get("customer"))
+            self.counters.verified_ok += count
+            for target in targets:
+                self.ledger.note_serve(target.get("customer") or action.get("customer"))
         elif ok is False:
-            self.counters.verified_fail += 1
+            self.counters.verified_fail += count
 
     def on_verify(self, record: dict) -> None:
         self.counters.checks += 1

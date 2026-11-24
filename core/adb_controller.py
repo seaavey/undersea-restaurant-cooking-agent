@@ -350,6 +350,45 @@ class AdbController:
     def drag(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 600) -> ActionResult:
         return self.swipe(x1, y1, x2, y2, duration_ms)
 
+    def drag_sequence(
+        self,
+        moves: Iterable[tuple[int, int, int, int]],
+        duration_ms: int = 280,
+        delay_s: float = 0.15,
+    ) -> ActionResult:
+        """Send several sequential drags in a single `adb shell` invocation.
+
+        Serving three customers used to cost three ADB round trips (~0.4 s of
+        overhead each, measured on the 2026-11-23 round). The caller validates
+        every source/target before this call; this method only paces the moves.
+        """
+        items = [(int(x1), int(y1), int(x2), int(y2)) for x1, y1, x2, y2 in moves]
+        if not items:
+            raise ValueError("drag_sequence requires at least one move")
+        if len(items) == 1:
+            x1, y1, x2, y2 = items[0]
+            return self.drag(x1, y1, x2, y2, duration_ms)
+        delay = max(0.0, float(delay_s))
+        parts: list[str] = []
+        total_sleep = 0.0
+        for index, (x1, y1, x2, y2) in enumerate(items):
+            if index and delay > 0:
+                parts.append(f"sleep {delay:.3f}")
+                total_sleep += delay
+            parts.append(f"input swipe {x1} {y1} {x2} {y2} {int(duration_ms)}")
+        script = "; ".join(parts)
+        start = time.monotonic()
+        cmd = self._args("shell", script)
+        if self.dry_run:
+            result = ActionResult(ok=True, command=cmd, duration=0.0, stdout="dry-run")
+        else:
+            timeout = max(self.timeout, len(items) * (int(duration_ms) / 1000.0 + delay) + 4.0)
+            _, out = self._call(cmd, timeout=timeout)
+            result = ActionResult(ok=True, command=cmd, duration=time.monotonic() - start,
+                                  stdout=out.decode("utf-8", "replace"))
+        self._actions.append(result)
+        return result
+
     def drag_and_tap_sequence(
         self,
         x1: int,
