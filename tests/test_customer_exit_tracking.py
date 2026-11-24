@@ -19,6 +19,8 @@ def _machine(customer_ids: list[str], served: str | None,
     m = CookingAgent.__new__(CookingAgent)          # no capture/detector needed
     m.abandoned = []
     m.exits_ambiguous = []
+    m.exits = []
+    m._deadline_trace = {}
     m.metrics = {"abandoned": 0, "exits_ambiguous": 0, "frames": 1}
     m.entry_status = "entry_confirmed"
     m.clock = SimpleNamespace(now=lambda: 1.0)
@@ -139,3 +141,88 @@ def test_a_card_seen_again_spends_the_ambiguity_so_the_next_exit_counts():
     assert [a["customer"] for a in m.abandoned] == ["slot_0"]
     assert m.metrics["abandoned"] == 1
     assert m.metrics["exits_ambiguous"] == 0
+
+
+# ------------------------------------------------------- the head count, not the bucket
+def test_every_departure_is_recorded_even_when_no_bucket_counts_it():
+    """"abandoned: 0" must never be read as "nobody left".
+
+    Eight rounds on 2026-11-24 logged 98 departures and zero `abandoned`, because
+    the agent drags at nearly every card before it expires and each of those exits
+    was booked `ambiguous`. The head count has to survive that, so every departure
+    is written to `self.exits` with its kind and its own evidence.
+    """
+    m = _machine(["slot_1"], served="slot_0")
+    m._track_customer_exits()               # slot_0 leaves after being delivered
+
+    assert m.metrics["abandoned"] == 0, "a delivered exit is not an abandonment"
+    assert m.metrics["exits_ambiguous"] == 0
+    assert len(m.exits) == 1, "but it is still a departure"
+    record = m.exits[0]
+    assert record["customer"] == "slot_0"
+    assert record["kind"] == "delivered"
+    assert record["served"] is True
+
+
+def test_the_three_exit_kinds_are_counted_separately():
+    m = _machine([], served=None)
+    # Establish a clean baseline first: the fixture seeds two seen ids, and
+    # letting those drop here would add two unrelated `unserved` departures.
+    m.observation = SimpleNamespace(customers=[], stations=[])
+    m._track_customer_exits()
+    m.exits.clear()
+    m.abandoned.clear()
+    m.exits_ambiguous.clear()
+    m.metrics["abandoned"] = 0
+    m.metrics["exits_ambiguous"] = 0
+
+    m._seen_customers = {"a", "b", "c"}
+    m._last_served_customers = {"a"}
+    m._ambiguous_served_customers = {"b"}
+    m._track_customer_exits()
+
+    kinds = sorted(r["kind"] for r in m.exits)
+    assert kinds == ["ambiguous", "delivered", "unserved"]
+    assert m.metrics["abandoned"] == 1, "only the unserved kind is `abandoned`"
+    assert m.metrics["exits_ambiguous"] == 1
+    assert len(m.exits) == 3, "the head count is all three"
+
+
+def test_a_departure_carries_the_deadline_fill_read_while_the_card_was_visible():
+    """The meter is the only measured evidence of *why* a card expired.
+
+    Once the card is gone the meter cannot be read, so it has to be sampled while
+    the card is still there. The order below is the real one: the card is visible
+    and sampled first, the agent then drags at it, and only afterwards does it
+    vanish. A departure with no sample reports None rather than a made-up urgency.
+    """
+    m = _machine([], served=None)
+    m._seen_customers = {"slot_0"}
+    m.observation = SimpleNamespace(
+        customers=[SimpleNamespace(id="slot_0", deadline_fill=0.03,
+                                   deadline_confidence=0.9)], stations=[])
+    m._track_customer_exits()               # card still there: sample the meter
+    assert m._deadline_trace["slot_0"]["fill"] == 0.03
+    assert m.exits == [], "nothing left yet"
+
+    # The drag happens after that frame, so the ambiguity mark is set last.
+    m._ambiguous_served_customers = {"slot_0"}
+    m.observation = SimpleNamespace(customers=[], stations=[])
+    m._track_customer_exits()               # now it leaves
+    record = m.exits[0]
+    assert record["kind"] == "ambiguous"
+    assert record["deadline_fill"] == 0.03, "the fill from the last visible frame"
+    assert record["deadline_confidence"] == 0.9
+
+
+def test_a_departure_with_no_meter_reading_reports_none_not_zero():
+    m = _machine([], served=None)
+    m._seen_customers = {"slot_0"}
+    m._ambiguous_served_customers = {"slot_0"}
+    m.observation = SimpleNamespace(
+        customers=[SimpleNamespace(id="slot_0", deadline_fill=None,
+                                   deadline_confidence=0.0)], stations=[])
+    m._track_customer_exits()
+    m.observation = SimpleNamespace(customers=[], stations=[])
+    m._track_customer_exits()
+    assert m.exits[0]["deadline_fill"] is None

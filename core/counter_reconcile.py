@@ -99,6 +99,12 @@ class CustomerLedger:
     served_count_by_customer: dict[str, int] = field(default_factory=dict)
     abandoned_events: int = 0
     exit_ambiguous_events: int = 0
+    #: Every observed departure, from `customer_exit` records only. Old logs have
+    #: no such records, so these stay 0 and the legacy buckets remain the only
+    #: numbers — which is why they are reported side by side rather than merged.
+    departures: int = 0
+    departures_by_kind: dict[str, int] = field(default_factory=dict)
+    ambiguous_fills: list[float] = field(default_factory=list)
 
     def note_serve(self, customer: str | None) -> None:
         if not customer:
@@ -116,6 +122,15 @@ class CustomerLedger:
         self.exit_ambiguous_events += 1
         if customer:
             self.exits_ambiguous.add(customer)
+
+    def note_departure(self, record: dict) -> None:
+        """Fold one `customer_exit` record into the departure head count."""
+        self.departures += 1
+        kind = record.get("kind") or "unserved"
+        self.departures_by_kind[kind] = self.departures_by_kind.get(kind, 0) + 1
+        fill = record.get("deadline_fill")
+        if kind == "ambiguous" and isinstance(fill, (int, float)):
+            self.ambiguous_fills.append(float(fill))
 
     @property
     def unique_served(self) -> int:
@@ -141,10 +156,18 @@ class CustomerLedger:
             "abandon_events": self.abandoned_events,
             "exit_ambiguous_events": self.exit_ambiguous_events,
             "serves_per_slot": dict(sorted(self.served_count_by_customer.items())),
+            "departures": self.departures,
+            "departures_by_kind": dict(sorted(self.departures_by_kind.items())),
+            "ambiguous_fill_median": (
+                round(sorted(self.ambiguous_fills)[len(self.ambiguous_fills) // 2], 3)
+                if self.ambiguous_fills else None),
+            "ambiguous_near_expiry": sum(1 for f in self.ambiguous_fills if f <= 0.05),
             "note": ("slot ids are recycled between customers; these counts are "
-                     "per slot, not per human customer. An exit_ambiguous event is "
-                     "a departure after a dispatched serve the verifier could not "
-                     "confirm, so it is neither a walk-out nor a proven delivery"),
+                     "per slot, not per human customer. `departures` counts every "
+                     "observed exit from the `customer_exit` records and is the "
+                     "number to use for \"how many left\"; `abandon_events` still "
+                     "means the unserved kind only, because logs written before the "
+                     "split have no departure records at all"),
         }
 
 
@@ -227,6 +250,17 @@ class CounterReconciler:
     def on_exit_ambiguous(self, record: dict) -> None:
         self.ledger.note_exit_ambiguous(record.get("customer"))
 
+    def on_exit(self, record: dict) -> None:
+        """One observed departure, carrying its own evidence.
+
+        This is the record that answers "how many customers left": the legacy
+        `customer_abandoned` event only fires for the unserved kind, and on a
+        round where the agent drags at nearly every card that is almost none of
+        them. Kept separate from the two legacy buckets so an old log without
+        these records still replays exactly as before.
+        """
+        self.ledger.note_departure(record)
+
     def on_event(self, kind: str, record: dict) -> None:
         if kind == "action":
             self.on_action(record.get("result") or record)
@@ -236,6 +270,8 @@ class CounterReconciler:
             self.on_abandoned(record)
         elif kind == "customer_exit_ambiguous":
             self.on_exit_ambiguous(record)
+        elif kind == "customer_exit":
+            self.on_exit(record)
 
     # ----------------------------------------------------------------- output
     def reconcile(self, game_items_served: int | None = None) -> dict[str, object]:

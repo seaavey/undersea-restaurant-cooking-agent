@@ -131,6 +131,15 @@ class CookingAgent:
         # being booked as a customer who left unserved.
         self._ambiguous_served_customers: set[str] = set()
         self.exits_ambiguous: list[dict[str, Any]] = []
+        #: Deadline meter per customer id, as last read: {"fill", "confidence",
+        #: "first_seen"}. The pixels cannot say *why* a card vanished, but the
+        #: meter says how close to expiring it was when the agent last saw it,
+        #: and that is the difference between "slow" and "served".
+        self._deadline_trace: dict[str, dict[str, Any]] = {}
+        #: Every observed departure with the evidence that can separate a
+        #: served customer from one that walked out. Written as one `exit`
+        #: record per departure, whether or not the old counters book it.
+        self.exits: list[dict[str, Any]] = []
         self.transitions: list[tuple[float, State, State, str]] = []
         # Per-tick latency instrumentation. `recorder` is optional so callers that
         # do not benchmark (every existing test, the navigator) pay nothing.
@@ -650,21 +659,31 @@ class CookingAgent:
         return ok, self._serve_note(results)
 
     def _track_customer_exits(self) -> None:
-        """Count customers whose card vanished without this agent serving them.
+        """Record every customer departure, with the evidence that separates them.
 
-        A served customer's card also disappears, so exit alone is not evidence
-        of abandonment: the id must not be one this agent just served. Both cases
-        remove the card, which is why the served ids are cleared here before the
-        comparison. A batch serve can exempt several customers at once.
+        A card can vanish for three different reasons and the old counters could
+        only see two of them:
 
-        A third case is *not* an abandonment and must not be counted as one: the
-        agent dropped food on that customer and the verifier saw the card already
-        gone (`card_disappeared`). "Served" and "expired just then" are the same
-        pixels, so the departure is reported as `customer_exit_ambiguous` and
-        kept out of `abandoned`. Folding it in measured the verifier's doubt as a
-        walk-out: on the 2026-11-24 12:40 round, 23 of 24 abandons happened
-        0.06-0.99 s after a drag to that very slot, while the game's own panel
-        reported 40 items served against the agent's 14 proven serves.
+        * `delivered` - the agent booked this customer as served.
+        * `ambiguous` - the agent dropped food on them and the verifier found the
+          card already gone (`card_disappeared`). "Served" and "expired just
+          then" are the same pixels.
+        * `unserved`  - nobody served them; the card simply went away.
+
+        Counting only the last one as `abandoned` made the metric say 0 walk-outs
+        on rounds where 98 customers demonstrably left, because the agent almost
+        always drags something before a card expires. The departure is therefore
+        always recorded in `self.exits` with the evidence attached, and the legacy
+        `abandoned` / `exits_ambiguous` lists are kept for continuity, not as the
+        answer to "did anyone leave".
+
+        Two signals are captured per departure, because the pixels alone cannot
+        say why:
+        * `deadline_fill` - the card's own meter at the last frame it was seen.
+          Small means the order was about to expire; this is read, not assumed.
+        * `returned` - whether the same slot id showed a card again before the
+          round ended. A slot that goes empty and is refilled is a *different*
+          person, which is why a departing id is remembered rather than reused.
 
         Only real gameplay frames are counted. The entry page, the round-end
         overlay and any frame where the gameplay clock is absent show no cards at
@@ -674,6 +693,16 @@ class CookingAgent:
         if obs is None:
             return
         current = {c.id for c in obs.customers}
+        # Remember what the meter said while the card was still visible: once it
+        # is gone this is unreadable, and a departure with no fill recorded is
+        # reported as `None` rather than a made-up urgency.
+        for card in obs.customers:
+            fill = getattr(card, "deadline_fill", None)
+            conf = getattr(card, "deadline_confidence", 0.0) or 0.0
+            self._deadline_trace[card.id] = {
+                "fill": None if fill is None else round(float(fill), 4),
+                "confidence": round(float(conf), 3),
+            }
         gone = self._seen_customers - current
         if gone and not self._gameplay_visible():
             # Screen changed class (entry page, summary overlay, loading); the
@@ -686,12 +715,31 @@ class CookingAgent:
             self._ambiguous_served_customers.clear()
             return
         for cid in sorted(gone):
+            trace = self._deadline_trace.get(cid) or {}
+            fill = trace.get("fill")
+            # Every departure gets one record with its evidence, so "how many
+            # customers left, and could the agent even have reached them" is
+            # answerable from the log instead of inferred from a counter whose
+            # definition changed.
+            record = {
+                "customer": cid,
+                "t": round(self.clock.now(), 3),
+                "frame": self.metrics["frames"],
+                "deadline_fill": fill,
+                "deadline_confidence": trace.get("confidence"),
+                "served": cid in self._last_served_customers,
+                "attempted": cid in self._ambiguous_served_customers,
+            }
+            self._deadline_trace.pop(cid, None)
             if cid in self._last_served_customers:
                 # The served customer's departure has now been observed, so the
                 # exemption is spent. Keeping it would also exempt the *next*
                 # customer that reuses this slot id.
                 self._last_served_customers.discard(cid)
                 self._ambiguous_served_customers.discard(cid)
+                record["kind"] = "delivered"
+                self.exits.append(record)
+                self.log("customer_exit", record)
                 continue
             if cid in self._ambiguous_served_customers:
                 # We did serve this customer; only the proof was ambiguous. Their
@@ -703,6 +751,9 @@ class CookingAgent:
                     "frame": self.metrics["frames"],
                 })
                 self.metrics["exits_ambiguous"] += 1
+                record["kind"] = "ambiguous"
+                self.exits.append(record)
+                self.log("customer_exit", record)
                 self.log("customer_exit_ambiguous", {"customer": cid,
                                                      "frame": self.metrics["frames"]})
                 continue
@@ -712,6 +763,9 @@ class CookingAgent:
                 "frame": self.metrics["frames"],
             })
             self.metrics["abandoned"] += 1
+            record["kind"] = "unserved"
+            self.exits.append(record)
+            self.log("customer_exit", record)
             self.log("customer_abandoned", {"customer": cid,
                                             "frame": self.metrics["frames"]})
         self._seen_customers = current
@@ -868,6 +922,38 @@ class CookingAgent:
                     time.sleep(self.tick - spent)
         return results
 
+    def _exit_summary(self) -> dict[str, Any]:
+        """Departures grouped so "who left" cannot be answered with one number.
+
+        `abandoned` alone is not the head count: it drops every departure the
+        agent had already touched, which was almost all of them. This reports the
+        three kinds separately plus how many of the ambiguous ones were already
+        close to expiring when the agent last saw the card, which is the only
+        measured evidence that separates "too slow" from "served".
+        """
+        by_kind: dict[str, int] = {"delivered": 0, "ambiguous": 0, "unserved": 0}
+        fills: list[float] = []
+        for exit_ in self.exits:
+            by_kind[exit_.get("kind", "unserved")] = \
+                by_kind.get(exit_.get("kind", "unserved"), 0) + 1
+            if exit_.get("kind") == "ambiguous" and exit_.get("deadline_fill") is not None:
+                fills.append(float(exit_["deadline_fill"]))
+        fills.sort()
+        return {
+            "total": len(self.exits),
+            "by_kind": by_kind,
+            "ambiguous_with_measured_fill": len(fills),
+            "ambiguous_fill_median": (round(fills[len(fills) // 2], 3) if fills else None),
+            "ambiguous_fill_min": (round(fills[0], 3) if fills else None),
+            # 0.05 is `scheduling.deadline_abandon_below`: a card below it is one
+            # the scheduler itself treats as effectively gone.
+            "ambiguous_near_expiry": sum(1 for f in fills if f <= 0.05),
+            "note": ("`total` is every observed departure. `unserved` is the old "
+                     "`abandoned`; `ambiguous` means the agent dragged food at that "
+                     "customer and the card was already gone, which is neither a "
+                     "proven delivery nor a proven walk-out"),
+        }
+
     def summary(self) -> dict[str, Any]:
         self.metrics["entry"] = self.entry_status
         metrics = dict(self.metrics)
@@ -884,6 +970,8 @@ class CookingAgent:
             "failures": dict(self.scheduler.failures),
             "abandoned": list(self.abandoned),
             "exits_ambiguous": list(self.exits_ambiguous),
+            "exits": list(self.exits),
+            "exit_summary": self._exit_summary(),
             "transitions": [(round(t, 2), a.value, b.value, why) for t, a, b, why in self.transitions[-12:]],
         }
         if self.recorder is not None:

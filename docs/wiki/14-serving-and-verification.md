@@ -44,20 +44,39 @@ A batch is still one `SERVE_CUSTOMER` action, with
 - **Agent** (`CookingAgent._confirm_serve`): re-detects the single after-frame
   and emits one verdict per attempted customer. Only customers whose card shows
   a semantic change are booked as delivered; the rest stay `unknown`.
-- **Departures** (`CookingAgent._track_customer_exits`): three separate buckets,
-  because the pixels support three different claims.
-  - A customer booked as delivered and now gone is a delivery — not counted.
-  - A customer the agent dragged food onto whose card the verifier found already
-    gone (`card_disappeared`) is `customer_exit_ambiguous` / `exits_ambiguous`:
-    "served" and "expired at that instant" are the same pixels, so the round log
-    keeps it out of `abandoned` instead of counting the verifier's doubt as a
-    walk-out. The mark covers exactly one departure observation — a card still
-    visible on the next tick spends it, so a later exit in that recycled slot is
-    a real walk-out.
-  - Every other vanished card is `customer_abandoned`. Measured before this
-    split: 152 events across ten saved rounds, of which **113** landed within 1
-    s (0.06-1.00 s) of the agent's own drag to that very slot. The 2026-11-24
-    12:40 round alone was 23 of 24.
+- **Departures** (`CookingAgent._track_customer_exits`): every customer whose
+  card vanishes is written once to `self.exits` as a `customer_exit` record
+  carrying its own evidence. The record is the head count; the older lists are
+  buckets inside it.
+  - `delivered` — the agent booked this customer as served.
+  - `ambiguous` — the agent dragged food at them and the verifier found the card
+    already gone (`card_disappeared`). "Served" and "expired just then" are the
+    same pixels.
+  - `unserved` — nobody served them. This is what `metrics["abandoned"]` has
+    always counted.
+
+  **`abandoned: 0` does not mean nobody left.** On 2026-11-24 the agent logged
+  98 departures across eight rounds with zero `abandoned`, because it drags at
+  nearly every card before that card expires, so almost every exit is
+  `ambiguous`. Use `metrics["exits"]` / `exit_summary` / the reconciler's
+  `departures` for the head count. Measured over all 18 saved rounds: 252
+  departures, 218 `ambiguous`, 34 `unserved`.
+
+  Each record also stores `deadline_fill` — the card's own meter from the last
+  frame it was visible, sampled while the card still exists — plus
+  `deadline_confidence`. That is the only measured evidence separating "the
+  agent was too slow" from "the order was already over": a fill at or below
+  `scheduling.deadline_abandon_below` (0.05) means the order was about to
+  expire. A card with no reading is recorded `None`, never a guessed urgency.
+  The meter does read on real frames (5 of 5 saved gameplay cards, 0.030–0.095,
+  confidence 0.64–0.67), but that sample is small — do not treat the fill
+  distribution as calibrated yet.
+
+  The mark covers exactly one departure observation: a card still visible on the
+  next tick spends it, so a later exit in that recycled slot is judged on its
+  own. Splitting these buckets without keeping a head count is what produced the
+  misleading `abandoned: 0`; the departure record exists so that cannot recur.
+
 - **Recreate**: with `runtime.recreate_on_serve: true` (the shipped config) each
   serve rebuilds its dish **immediately after that drag**, in the same
   `adb shell` call: drag → 80 ms pause → that station's refill taps → next drag.

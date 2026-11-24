@@ -191,6 +191,36 @@ def test_ambiguous_exits_never_inflate_the_abandoned_count():
     assert d["slots_exit_ambiguous"] == 1
 
 
+def test_the_departure_head_count_survives_a_zero_abandoned_round():
+    """"abandoned: 0" must not be reported as "nobody left".
+
+    Eight rounds on 2026-11-24 logged 98 departures and zero `abandoned`. The
+    `customer_exit` records carry the head count, and the legacy buckets keep
+    their old meaning so a log without these records replays unchanged.
+    """
+    r = CounterReconciler()
+    r.on_event("customer_exit", {"customer": "s0", "kind": "ambiguous", "deadline_fill": 0.02})
+    r.on_event("customer_exit", {"customer": "s1", "kind": "ambiguous", "deadline_fill": 0.40})
+    r.on_event("customer_exit", {"customer": "s2", "kind": "delivered"})
+    r.on_event("customer_exit", {"customer": "s0", "kind": "unserved"})
+    d = r.ledger.as_dict()
+
+    assert d["abandon_events"] == 0, "no legacy abandon events in this log"
+    assert d["departures"] == 4, "but four customers demonstrably left"
+    assert d["departures_by_kind"] == {"ambiguous": 2, "delivered": 1, "unserved": 1}
+    assert d["ambiguous_near_expiry"] == 1, "only the 0.02 fill was about to expire"
+    assert d["ambiguous_fill_median"] == 0.4
+
+
+def test_a_log_without_departure_records_reports_zero_departures():
+    """Old logs must not be back-filled with numbers they never contained."""
+    r = CounterReconciler()
+    r.on_event("customer_abandoned", {"customer": "s0"})
+    d = r.ledger.as_dict()
+    assert d["departures"] == 0, "no customer_exit records existed then"
+    assert d["abandon_events"] == 1, "the legacy number still stands on its own"
+
+
 # ============================================================ reconciliation output
 def test_without_a_game_tally_the_report_says_not_available():
     r = CounterReconciler()
