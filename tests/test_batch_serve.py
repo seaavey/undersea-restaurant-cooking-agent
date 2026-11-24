@@ -139,6 +139,7 @@ def test_single_ready_customer_keeps_the_old_single_serve_action():
 class FakeCtrl:
     def __init__(self):
         self.sequences = []
+        self.batches = []
         self.drags = []
         self.taps = []
 
@@ -156,6 +157,10 @@ class FakeCtrl:
 
     def drag_sequence(self, moves, duration_ms=280, delay_s=0.15):
         self.sequences.append([tuple(move) for move in moves])
+
+    def drag_and_tap_batch(self, entries, duration_ms=280, delay_s=0.15, **kwargs):
+        self.batches.append([(tuple(move), [tuple(p) for p in taps])
+                             for move, taps in entries])
 
 
 class CountingCapture:
@@ -285,8 +290,31 @@ def test_batch_serve_drops_a_second_serve_for_the_same_customer():
     assert [entry["customer"] for entry in result.attempted] == ["c0"]
 
 
-def test_batch_serve_reports_the_recreate_it_skips():
-    """No invented drag+tap burst: the skipped recreate is named, not hidden."""
+def test_batch_serve_recreates_each_dish_right_after_its_drag():
+    """Hand a dish over, then rebuild it in the same burst.
+
+    The user's requirement: a burger given to a customer must be made again
+    immediately, not once the counter is empty.
+    """
+    before, after = frames_with_patch((700, 220, 60, 40))
+    ctrl, capture = FakeCtrl(), CountingCapture(after)
+    obs = {**BATCH_OBS, "recreate_sequences": {"burger": [[900, 500]],
+                                               "soda": [[280, 310]]}}
+    action = Action("SERVE_CUSTOMER", customer="c0", item="burger", params={"serves": [
+        {"customer": "c0", "item": "burger", "source": [1115, 570]},
+        {"customer": "c1", "item": "soda", "source": [256, 367]},
+    ]})
+    result = executor(ctrl, capture, recreate_on_serve=True).execute(action, obs, frame=before)
+
+    assert result.ok is True
+    assert ctrl.batches == [[((1115, 570, 601, 241), [(900, 500)]),
+                             ((256, 367, 721, 241), [(280, 310)])]], (
+        "each drag must be followed by its own recreate taps in one burst"
+    )
+    assert result.recreate_skipped == [], "every dish had a refill sequence"
+
+
+def test_a_dish_without_a_refill_sequence_is_named_not_silently_dropped():
     before, after = frames_with_patch((700, 220, 60, 40))
     ctrl, capture = FakeCtrl(), CountingCapture(after)
     obs = {**BATCH_OBS, "recreate_sequences": {"burger": [[900, 500]]}}
@@ -296,13 +324,41 @@ def test_batch_serve_reports_the_recreate_it_skips():
     ]})
     result = executor(ctrl, capture, recreate_on_serve=True).execute(action, obs, frame=before)
 
-    assert result.ok is True
-    assert result.recreate_skipped == ["burger"]
-    assert result.as_dict()["recreate_skipped"] == ["burger"]
-    assert "recreate_deferred" not in result.as_dict(), (
-        "nothing replays these taps later, so 'deferred' would be a false promise"
-    )
-    assert ctrl.taps == [], "batch recreation is skipped, not invented"
+    assert result.recreate_skipped == ["soda"]
+    assert result.as_dict()["recreate_skipped"] == ["soda"]
+
+
+def test_recreate_on_serve_false_sends_bare_drags_and_says_so():
+    before, after = frames_with_patch((700, 220, 60, 40))
+    ctrl, capture = FakeCtrl(), CountingCapture(after)
+    obs = {**BATCH_OBS, "recreate_sequences": {"burger": [[900, 500]]}}
+    action = Action("SERVE_CUSTOMER", customer="c0", item="burger", params={"serves": [
+        {"customer": "c0", "item": "burger", "source": [1115, 570]},
+        {"customer": "c1", "item": "soda", "source": [256, 367]},
+    ]})
+    result = executor(ctrl, capture, recreate_on_serve=False).execute(action, obs, frame=before)
+
+    assert ctrl.batches == []
+    assert ctrl.sequences == [[(1115, 570, 601, 241), (256, 367, 721, 241)]]
+    assert sorted(result.recreate_skipped) == ["burger", "soda"]
+
+
+def test_a_forbidden_recreate_point_refuses_the_whole_batch():
+    """A rebuild tap into the HUD must stop the burst before any drag."""
+    before, after = frames_with_patch((700, 220, 60, 40))
+    ctrl, capture = FakeCtrl(), CountingCapture(after)
+    obs = {**BATCH_OBS, "recreate_sequences": {"burger": [[1460, 30]],   # forbidden box
+                                               "soda": [[280, 310]]}}
+    action = Action("SERVE_CUSTOMER", customer="c0", item="burger", params={"serves": [
+        {"customer": "c0", "item": "burger", "source": [1115, 570]},
+        {"customer": "c1", "item": "soda", "source": [256, 367]},
+    ]})
+    result = executor(ctrl, capture, recreate_on_serve=True).execute(action, obs, frame=before)
+
+    assert result.ok is False
+    assert "forbidden" in result.error
+    assert ctrl.batches == [] and ctrl.sequences == [] and ctrl.drags == []
+    assert capture.calls == 0
 
 
 def test_an_identical_batch_is_suppressed_inside_the_dedupe_window():

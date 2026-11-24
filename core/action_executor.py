@@ -557,8 +557,15 @@ class ActionExecutor:
                     continue
                 used_sources.add(source.as_tuple())
                 used_customers.add(customer)
+                # Rebuild this dish as soon as it is handed over. The station's
+                # refill sequence is read from the same observation that produced
+                # the source point, so a missing sequence means "cannot rebuild
+                # yet" and is reported rather than skipped silently.
+                rebuild = ([] if (action.params or {}).get("skip_recreate")
+                           else self._serve_recreate_sequence(view, item))
                 plan.append({"customer": customer, "item": item,
-                             "source": source, "target": target})
+                             "source": source, "target": target,
+                             "recreate": list(rebuild)})
             if not plan:
                 raise GuardError("no distinct ready source for any serve in the batch")
             signature = frozenset((e["customer"], e["item"], e["source"].as_tuple(),
@@ -580,28 +587,37 @@ class ActionExecutor:
                 for entry in plan:
                     entry["source"] = mapper.map_point(entry["source"])
                     entry["target"] = mapper.map_point(entry["target"])
+                    entry["recreate"] = [mapper.map_point(pt) for pt in entry["recreate"]]
             for entry in plan:
                 self.guard.check_point(entry["source"], width, height)
                 self.guard.check_point(entry["target"], width, height)
                 if any(_segment_intersects_box(entry["source"], entry["target"], box)
                        for box in self.profile.scaled_forbidden(width, height)):
                     raise GuardError("drag path crosses forbidden region")
+                # Every recreate tap is validated here, before ANY gesture is
+                # sent: a forbidden rebuild point must refuse the whole batch
+                # rather than fire after a drag has already moved the dish.
+                for pt in entry["recreate"]:
+                    self.guard.check_point(pt, width, height)
         except (GuardError, CoordinateError) as exc:
             res = ExecutionResult(action=action, ok=False, changed=False,
                                   duration=time.monotonic() - start, error=str(exc))
             self.log.append(res)
             return res
 
-        # A batch sends drags only; interleaving the configured recreate taps
-        # would be a gesture nobody has recorded. Nothing replays them on a later
-        # tick (the station keeps its own refill path), so the honest label is
-        # "skipped", and it is reported instead of silently dropped.
+        # Each serve rebuilds its dish in the same burst: hand the dish over, then
+        # put a fresh one where it came from. `recreate_on_serve: false` (or the
+        # endgame `skip_recreate`) still sends bare drags, and the items that
+        # could not be rebuilt are named instead of silently dropped.
         skipped: list[str] = []
-        if self.recreate_on_serve and not (action.params or {}).get("skip_recreate"):
+        if not self.recreate_on_serve:
             for entry in plan:
-                item = entry["item"]
-                if item not in skipped and self._serve_recreate_sequence(view, item):
-                    skipped.append(item)
+                if entry["item"] not in skipped:
+                    skipped.append(entry["item"])
+        else:
+            for entry in plan:
+                if not entry["recreate"] and entry["item"] not in skipped:
+                    skipped.append(entry["item"])
 
         key = action.key()
         self._in_flight.add(key)
@@ -621,7 +637,15 @@ class ActionExecutor:
             moves = [(e["source"].x, e["source"].y, e["target"].x, e["target"].y)
                      for e in plan]
             gesture_started = time.monotonic()
-            if hasattr(self.controller, "drag_sequence"):
+            if all(e["recreate"] for e in plan) and hasattr(self.controller, "drag_and_tap_batch"):
+                self.controller.drag_and_tap_batch(
+                    [(move, [(p.x, p.y) for p in e["recreate"]])
+                     for move, e in zip(moves, plan)],
+                    int(self.drag_duration_ms),
+                    delay_s=self.serve_batch_gap,
+                )
+                gesture = "drag_and_tap_batch"
+            elif hasattr(self.controller, "drag_sequence"):
                 self.controller.drag_sequence(moves, int(self.drag_duration_ms),
                                               delay_s=self.serve_batch_gap)
                 gesture = "drag_sequence"

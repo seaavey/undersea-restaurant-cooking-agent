@@ -241,3 +241,40 @@ def test_screencap_raw_bgr_parses_16_byte_and_12_byte_android_headers_and_reject
     ctrl_png = AdbController(serial="x", runner=FakeRunner(responses={"exec-out screencap": PNG}))
     with pytest.raises(AdbError):
         ctrl_png.screencap_raw_bgr()
+
+
+def test_drag_and_tap_batch_interleaves_each_serve_with_its_recreate():
+    """One shell call: drag, recreate, drag, recreate — in that order."""
+    runner = FakeRunner()
+    ctrl = AdbController(serial="R58M", runner=runner)
+    res = ctrl.drag_and_tap_batch(
+        [((1115, 570, 601, 241), [(1305, 565)]),
+         ((256, 367, 721, 241), [(280, 310)])],
+        duration_ms=280, delay_s=0.15, post_drag_delay_s=0.08,
+    )
+
+    assert res.ok
+    assert len(runner.calls) == 1
+    script = runner.calls[-1][-1]
+    assert script == (
+        "input swipe 1115 570 601 241 280; sleep 0.080; input tap 1305 565"
+        "; sleep 0.150; input swipe 256 367 721 241 280; sleep 0.080; input tap 280 310"
+    ), script
+
+
+def test_drag_and_tap_batch_with_one_entry_routes_to_the_single_pair_call():
+    runner = FakeRunner()
+    ctrl = AdbController(serial="R58M", runner=runner)
+    res = ctrl.drag_and_tap_batch([((10, 20, 30, 40), [(50, 60)])], duration_ms=200)
+
+    assert res.ok
+    assert len(runner.calls) == 1
+    script = runner.calls[-1][-1]
+    assert script.startswith("input swipe 10 20 30 40 200")
+    assert "input tap 50 60" in script
+
+
+def test_drag_and_tap_batch_rejects_an_empty_batch():
+    ctrl = AdbController(serial="x", runner=FakeRunner(), dry_run=True)
+    with pytest.raises(ValueError):
+        ctrl.drag_and_tap_batch([])

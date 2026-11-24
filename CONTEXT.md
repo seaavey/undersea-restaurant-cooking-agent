@@ -200,7 +200,11 @@ via `main.py play`.
   executes `adb.drag_and_tap_sequence()` — serve drag + `80 ms` pause + dish
   recreate taps in ONE `adb shell` invocation — after validating every single
   tap coordinate through `SafetyGuard.check_point()`. Post-serve settle drops to
-  `action_settle_seconds: 0.15` when combined.
+  `action_settle_seconds: 0.15` when combined. For a **batch** serve the same
+  rule applies per customer via `adb.drag_and_tap_batch()`: drag → refill taps →
+  next drag, all in one shell call, with every refill coordinate validated
+  before any gesture. A dish handed over is therefore rebuilt immediately
+  instead of when the counter is empty.
 - **Observation prefetch cache (`core/state_machine.py`):** caches
   `_prefetched_observation` alongside `_prefetched_frame` after
   `_confirm_serve()`, eliminating duplicate ~135 ms `OrderDetector.detect()`

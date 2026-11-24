@@ -389,6 +389,74 @@ class AdbController:
         self._actions.append(result)
         return result
 
+    def drag_and_tap_batch(
+        self,
+        entries: Iterable[tuple[tuple[int, int, int, int], Iterable[tuple[int, int]]]],
+        duration_ms: int = 280,
+        delay_s: float = 0.15,
+        post_drag_delay_s: float = 0.08,
+        same_point_delay_s: float | None = None,
+    ) -> ActionResult:
+        """Serve several customers, recreating each dish right after its drag.
+
+        The 2026-11-24 rounds served dish after dish without rebuilding any of
+        them, so a counter ran dry and the kitchen had to start a fresh cook for
+        a dish that had just left. Rebuilding immediately after the hand-over
+        keeps each station stocked instead of waiting for it to be empty.
+
+        One `adb shell` call for the whole burst: three serve+recreate pairs used
+        to cost six round trips (~0.4 s each, measured on the 2026-11-23 round).
+        The caller validates every drag point AND every recreate tap before this
+        call; this method only paces the gestures.
+        """
+        pairs: list[tuple[tuple[int, int, int, int], list[tuple[int, int]]]] = [
+            ((int(x1), int(y1), int(x2), int(y2)), [(int(x), int(y)) for x, y in taps])
+            for (x1, y1, x2, y2), taps in entries
+        ]
+        if not pairs:
+            raise ValueError("drag_and_tap_batch requires at least one entry")
+        if len(pairs) == 1:
+            (x1, y1, x2, y2), taps = pairs[0]
+            return self.drag_and_tap_sequence(
+                x1, y1, x2, y2, duration_ms=duration_ms, taps=taps,
+                post_drag_delay_s=post_drag_delay_s, delay_s=delay_s,
+                same_point_delay_s=same_point_delay_s,
+            )
+
+        gap = max(0.0, float(delay_s))
+        post_delay = max(0.0, float(post_drag_delay_s))
+        parts: list[str] = []
+        total_sleep = 0.0
+        for index, ((x1, y1, x2, y2), taps) in enumerate(pairs):
+            if index and gap > 0:
+                parts.append(f"sleep {gap:.3f}")
+                total_sleep += gap
+            parts.append(f"input swipe {x1} {y1} {x2} {y2} {int(duration_ms)}")
+            if taps and post_delay > 0:
+                parts.append(f"sleep {post_delay:.3f}")
+                total_sleep += post_delay
+            if taps:
+                tap_parts, tap_sleep = self._tap_script_parts(
+                    taps, delay_s=delay_s, same_point_delay_s=same_point_delay_s
+                )
+                parts.extend(tap_parts)
+                total_sleep += tap_sleep
+        script = "; ".join(parts)
+        start = time.monotonic()
+        cmd = self._args("shell", script)
+        if self.dry_run:
+            result = ActionResult(ok=True, command=cmd, duration=0.0, stdout="dry-run")
+        else:
+            moves = len(pairs)
+            timeout = max(self.timeout,
+                          moves * (int(duration_ms) / 1000.0 + post_delay + gap)
+                          + total_sleep + 4.0)
+            _, out = self._call(cmd, timeout=timeout)
+            result = ActionResult(ok=True, command=cmd, duration=time.monotonic() - start,
+                                  stdout=out.decode("utf-8", "replace"))
+        self._actions.append(result)
+        return result
+
     def drag_and_tap_sequence(
         self,
         x1: int,

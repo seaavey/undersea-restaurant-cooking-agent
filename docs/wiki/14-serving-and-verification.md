@@ -45,14 +45,15 @@ A batch is still one `SERVE_CUSTOMER` action, with
   and emits one verdict per attempted customer. Only customers whose card shows
   a semantic change are booked as delivered; the rest stay `unknown` and the
   customer is not marked abandoned if their card vanished after a drag.
-- **Recreate**: a batch sends drags only, so the configured `recreate_on_serve`
-  taps are **skipped**, and the result says so with
-  `recreate_skipped: [item, ...]`. Nothing replays them on a later tick — the
-  station is refilled by its own cook/collect path, not by a deferred tap. The
-  field exists so a round log can tell "no recreate was needed" from "recreate
-  was skipped". A multi-drag + recreate burst is not implemented because no
-  recording shows that sequence, and inventing one would be a gesture with no
-  evidence behind it.
+- **Recreate**: with `runtime.recreate_on_serve: true` (the shipped config) each
+  serve rebuilds its dish **immediately after that drag**, in the same
+  `adb shell` call: drag → 80 ms pause → that station's refill taps → next drag.
+  A burger handed to a customer is made again right away instead of waiting for
+  the counter to run dry. Every refill tap is validated against `SafetyGuard`
+  before any gesture is sent, so one forbidden rebuild point refuses the whole
+  batch. With `recreate_on_serve: false`, or in the endgame `skip_recreate`
+  window, a batch sends bare drags and names the dishes it did not rebuild in
+  `recreate_skipped`.
 
 A tap gesture is never batched: a tap cannot name which finished dish it picks
 up, so `serve_gesture: tap` keeps the one-target path byte-for-byte.
@@ -75,10 +76,9 @@ disappeared is `unknown`, not proof. To promote a serve to confirmed:
   drag, not with the next action.
 
 The same recording should also measure a real batch burst: whether the game
-accepts three drags in one ADB call, and how the cards change after it. Until
-then `ready_sources` positions are trusted only as drag origins, the batch
-timing above is a projection, and post-serve recreation is skipped on every
-batch until that recording exists.
+accepts three drags plus their refill taps in one ADB call, and how the cards
+change after it. Until then `ready_sources` positions are trusted only as drag
+origins, and the batch timing above is a projection.
 
 Offline synthetic observations and community reports do not establish real
 device behavior.
