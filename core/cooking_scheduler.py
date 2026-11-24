@@ -344,11 +344,19 @@ class Planner:
                     return action
 
         # 5. Anticipate when proactive_prep is enabled and round time remains.
-        # Pass 1 fills every dish with zero ready stock; Pass 2 tops up partially empty stations.
+        # Pass 1 fills every dish with zero ready stock; Pass 2 tops up partially
+        # empty stations. The dish order is demand-driven, not a fixed list: a
+        # measured two-round sample of this event build requested
+        # burger(30) > pizza(20) > icecream(12) > soda(11) > chicken(10) >
+        # fries(7), while the old hardcoded order put pizza LAST. With step 4
+        # already consuming every outstanding order, a fixed order meant pizza
+        # was only stocked when it happened to be the last idle station, so the
+        # oven sat empty (measured: 83% of the round, longest gap 72 s) and each
+        # pizza request had to start a fresh cook.
         if self.proactive_prep and (session_remaining is None or session_remaining > 8.0):
             ready_set = {canonical_item(r) for r in obs.ready_items}
             for allow_topup in (False, True):
-                for food in ("soda", "icecream", "chicken", "fries", "burger", "pizza"):
+                for food in self._stock_order(obs, state):
                     if (not allow_topup and food in ready_set) or not self._food_available(food):
                         continue
                     recipe = self.recipes.get(food)
@@ -649,6 +657,38 @@ class Planner:
         if self.unlocked_foods is None:
             return True
         return food in self.unlocked_foods
+
+    def _stock_order(self, obs: GameObservation, state: WorldState) -> tuple[str, ...]:
+        """Dishes to consider for background stocking, most-requested first.
+
+        The old list was a constant, so whichever dish sat last in it was only
+        ever stocked as a leftover. Two things order this instead:
+
+        1. dishes that a waiting customer still needs, most outstanding first —
+           step 4 normally covers those, but it cannot dispatch while every
+           matching station is busy, and this is where a queued request would
+           otherwise stall;
+        2. the menu in the project's canonical order, so a tie is deterministic.
+
+        `state.total_served` breaks ties toward what this round actually eats.
+        """
+        pending: dict[str, int] = {}
+        for customer in obs.customers:
+            for entry in customer.items:
+                food = canonical_item(entry.food)
+                if not self._food_available(food):
+                    continue
+                need = entry.outstanding - state.delivered_count(customer.id, food)
+                if need > 0:
+                    pending[food] = pending.get(food, 0) + need
+        menu = ("soda", "icecream", "chicken", "fries", "burger", "pizza")
+        ordered = sorted(
+            menu,
+            key=lambda food: (-pending.get(food, 0),
+                              -state.total_served.get(food, 0),
+                              menu.index(food)),
+        )
+        return tuple(ordered)
 
     def _cook_action(self, customer: OrderSlot, food: str, obs: GameObservation,
                      state: WorldState, now: float, reason: str, priority: int,

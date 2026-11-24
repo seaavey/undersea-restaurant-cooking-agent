@@ -317,3 +317,31 @@ def test_ready_food_never_matches_a_longer_unknown_prefix():
     action = decide(planner, observation)
     assert action.type == "SERVE_CUSTOMER" and action.item == "fries"
 
+
+# --------------------------------------------------- background stocking order
+def test_stocking_follows_what_the_round_already_serves_when_nothing_is_queued():
+    """No queued order: prefer the dish this round has actually delivered."""
+    p = Planner(book(recipe("pizza", stations=("oven",)),
+                     recipe("soda", stations=("soda",))),
+                {"proactive_prep": True, "opening_prep": False})
+    observation = obs([], [station("oven"), station("soda")])
+    observation.ready_items = []
+    state = WorldState()
+    state.total_served = {"pizza": 7}
+
+    action = p.plan(observation, state, now=0.0, session_remaining=100.0)
+
+    assert action.type == "START_COOKING" and action.item == "pizza"
+
+
+def test_stocking_order_is_deterministic_with_no_demand_and_no_history():
+    p = Planner(book(recipe("pizza", stations=("oven",)),
+                     recipe("soda", stations=("soda",))),
+                {"proactive_prep": True, "opening_prep": False})
+    observation = obs([], [station("oven"), station("soda")])
+    observation.ready_items = []
+
+    first = decide(p, observation, session_remaining=100.0)
+    second = decide(p, observation, session_remaining=100.0)
+
+    assert (first.type, first.item) == (second.type, second.item)
