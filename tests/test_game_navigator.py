@@ -525,6 +525,73 @@ def test_event_menu_taps_arrow_tap_box_then_falls_back_to_left_tab_and_stops_ins
     assert ctrl.taps == [(1107, 626), (224, 344)]
 
 
+def test_the_configured_threshold_governs_over_a_sidecar_threshold():
+    """A sidecar `threshold` must not silently override `navigator.*_threshold`.
+
+    The two disagreed in the shipped tree: config said `mulai_threshold: 0.80`,
+    the `button_mulai.json` sidecar said `0.85`. Because `self.thresholds` is
+    always populated from config, the sidecar won every time and the config knob
+    was dead. Measured on every saved navigator capture, labelled by the hub's
+    own card (`nav:event_resto`):
+
+        HUB   n=16  button:mulai 0.411-0.436
+        ENTRY n=53  button:mulai 0.829-0.960
+
+    0.85 rejected 10 of 53 real entry pages; a rejected entry page fell through
+    to the sidebar-tab branch, was classified EVENT_MENU, and the run died with
+    "no untried Event Hub target left on EVENT_MENU" while already standing on
+    that page (ticket unspent). Geometry still comes from the sidecar.
+    """
+    nav, _ = _nav({"button:mulai": 0.0}, mulai_threshold=0.80)
+    nav.engine.library.templates["button:mulai"].path = _MetaPath(
+        {"source_box": {"x": 1257, "y": 602, "w": 276, "h": 92},
+         "calibration_size": [1612, 720], "threshold": 0.85})
+    sig = nav._read_signal(np.zeros((720, 1612, 3), np.uint8), "button:mulai")
+    assert sig.threshold == 0.80, "the configured threshold is the governing one"
+    assert sig.source_box is not None, "geometry must still come from the sidecar"
+
+
+def test_an_entry_page_scoring_below_the_sidecar_value_is_still_recognised():
+    """0.84 is a real entry-page score; it must not be treated as the hub.
+
+    Three saved captures score 0.829 and four more sit in 0.840-0.844 — all real
+    entry pages. With the governing threshold at the configured 0.80 they are
+    recognised, and observe() no longer falls through to the tab branch.
+    """
+    nav, ctrl = _nav({"button:mulai": 0.84, "nav:event_resto": 0.0,
+                      "nav:event_resto_tab": 0.926}, mulai_threshold=0.80)
+    nav.engine.library.templates["button:mulai"].path = _MetaPath(
+        {"calibration_size": [1612, 720], "threshold": 0.85})
+    state, sig = nav.observe(_frame())
+    assert state == UNDERSEA_RESTAURANT
+    assert ctrl.taps == [], "classification alone must never tap"
+
+
+def test_the_hub_is_still_not_mistaken_for_an_entry_page():
+    """The lowered gate must keep the real hub on EVENT_MENU: it scores 0.411-0.436."""
+    nav, _ = _nav({"button:mulai": 0.43, "nav:event_resto": 1.0,
+                   "nav:event_resto_tab": 1.0}, mulai_threshold=0.80)
+    nav.engine.library.templates["button:mulai"].path = _MetaPath(
+        {"calibration_size": [1612, 720], "threshold": 0.85})
+    state, _ = nav.observe(_frame())
+    assert state == EVENT_MENU
+
+
+def test_a_tab_only_screen_never_taps_mulai_without_a_ticket_precheck():
+    """A recognised entry page must still pass the ticket gate before any tap.
+
+    `allow_ticket_spend` authorises the tap and the ticket reader must return a
+    known positive balance. Here it returns None, so the run must stop with zero
+    gestures — recognising the screen never becomes a way to spend blind.
+    """
+    nav, ctrl = _nav({"nav:event_resto_tab": 0.926, "button:mulai": 0.95},
+                     ticket_reader=lambda: None)
+    nav.allow_ticket_spend = True
+    result = nav.run()
+    assert result.ticket_spent is False
+    assert ctrl.taps == [], "no readable ticket means no Mulai tap"
+
+
 def test_unknown_screen_calls_visual_advisor_read_only_and_sends_zero_taps():
     advisor_calls = []
 

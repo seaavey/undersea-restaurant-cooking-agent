@@ -364,10 +364,27 @@ class GameNavigator:
             if meta.get("allowed_region"):
                 allowed_region = Box.from_any(meta["allowed_region"])
             calibration_size = tuple(meta.get("calibration_size", (0, 0)))
-            threshold = float(meta.get("threshold", threshold))
+            # The configured threshold is the governing value, not the sidecar's.
+            # A sidecar `threshold` was overriding `navigator.mulai_threshold`
+            # silently, and the two disagreed: config said 0.80, the button:mulai
+            # sidecar said 0.85. Measured on every saved navigator capture with
+            # the hub's own card as the label (`nav:event_resto` 0.958-1.000 on
+            # hubs, <0.5 on entry pages):
+            #     HUB   n=16  button:mulai 0.411-0.436
+            #     ENTRY n=53  button:mulai 0.829-0.960
+            # so 0.85 rejected 10 of 53 real entry pages while 0.80 rejects none
+            # and still clears the hub band by 0.39. A rejected entry page fell
+            # through to the sidebar-tab branch, was classified EVENT_MENU, and
+            # the run died with "no untried Event Hub target left on EVENT_MENU"
+            # while standing on the entry page (ticket unspent).
+            #
+            # Geometry (source_box, tap_box, allowed_region, calibration_size)
+            # still comes from the sidecar: that is calibration, not policy.
+            threshold = threshold if threshold is not None else float(
+                meta.get("threshold", threshold))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-        hits = self.engine.detect(img, name)
+        hits = self.engine.detect(img, name, threshold=threshold)
         if not hits:
             return Signal(name=name, threshold=threshold,
                           source_box=source_box, tap_box=tap_box,
