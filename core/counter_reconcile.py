@@ -93,8 +93,12 @@ class CustomerLedger:
 
     served: set[str] = field(default_factory=set)
     abandoned: set[str] = field(default_factory=set)
+    #: Departures after a dispatched serve whose verdict was ambiguous. Not a
+    #: walk-out count: the same frame proves neither delivery nor expiry.
+    exits_ambiguous: set[str] = field(default_factory=set)
     served_count_by_customer: dict[str, int] = field(default_factory=dict)
     abandoned_events: int = 0
+    exit_ambiguous_events: int = 0
 
     def note_serve(self, customer: str | None) -> None:
         if not customer:
@@ -107,6 +111,11 @@ class CustomerLedger:
         self.abandoned_events += 1
         if customer:
             self.abandoned.add(customer)
+
+    def note_exit_ambiguous(self, customer: str | None) -> None:
+        self.exit_ambiguous_events += 1
+        if customer:
+            self.exits_ambiguous.add(customer)
 
     @property
     def unique_served(self) -> int:
@@ -127,11 +136,15 @@ class CustomerLedger:
         return {
             "slots_served": self.slots_served,
             "slots_abandoned": len(self.abandoned),
+            "slots_exit_ambiguous": len(self.exits_ambiguous),
             "serve_events": sum(self.served_count_by_customer.values()),
             "abandon_events": self.abandoned_events,
+            "exit_ambiguous_events": self.exit_ambiguous_events,
             "serves_per_slot": dict(sorted(self.served_count_by_customer.items())),
             "note": ("slot ids are recycled between customers; these counts are "
-                     "per slot, not per human customer"),
+                     "per slot, not per human customer. An exit_ambiguous event is "
+                     "a departure after a dispatched serve the verifier could not "
+                     "confirm, so it is neither a walk-out nor a proven delivery"),
         }
 
 
@@ -211,6 +224,9 @@ class CounterReconciler:
     def on_abandoned(self, record: dict) -> None:
         self.ledger.note_abandoned(record.get("customer"))
 
+    def on_exit_ambiguous(self, record: dict) -> None:
+        self.ledger.note_exit_ambiguous(record.get("customer"))
+
     def on_event(self, kind: str, record: dict) -> None:
         if kind == "action":
             self.on_action(record.get("result") or record)
@@ -218,6 +234,8 @@ class CounterReconciler:
             self.on_verify(record)
         elif kind == "customer_abandoned":
             self.on_abandoned(record)
+        elif kind == "customer_exit_ambiguous":
+            self.on_exit_ambiguous(record)
 
     # ----------------------------------------------------------------- output
     def reconcile(self, game_items_served: int | None = None) -> dict[str, object]:

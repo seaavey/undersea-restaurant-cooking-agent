@@ -157,6 +157,25 @@ def test_abandon_events_and_abandoned_slots_are_distinct():
     assert d["abandon_events"] == 3
 
 
+def test_ambiguous_exits_never_inflate_the_abandoned_count():
+    """A replay must not read the verifier's doubt as a walk-out.
+
+    `customer_exit_ambiguous` is a departure after a dispatched serve the pixels
+    could not confirm. It stays in its own bucket, because folding it into
+    `abandoned` is what reported 24 walk-outs on a round where 23 of them landed
+    within a second of a drag to that same slot.
+    """
+    r = CounterReconciler()
+    r.on_event("customer_abandoned", {"customer": "customer_slot_0"})
+    for _ in range(4):
+        r.on_event("customer_exit_ambiguous", {"customer": "customer_slot_1"})
+    d = r.ledger.as_dict()
+    assert d["abandon_events"] == 1
+    assert d["slots_abandoned"] == 1
+    assert d["exit_ambiguous_events"] == 4
+    assert d["slots_exit_ambiguous"] == 1
+
+
 # ============================================================ reconciliation output
 def test_without_a_game_tally_the_report_says_not_available():
     r = CounterReconciler()

@@ -465,6 +465,35 @@ def test_a_batch_exempts_every_served_customer_from_the_abandoned_count():
     assert agent._last_served_customers == set(), "both exemptions are spent"
 
 
+def test_a_tick_whose_serve_vanished_the_card_books_no_abandonment():
+    """The wiring test: `_ambiguous_served_customers` must be populated by the tick.
+
+    Ticking a serve that the verifier calls `card_disappeared` and then seeing the
+    same card still gone is one event, not two. Before this, the second tick
+    logged `customer_abandoned` and `abandoned` counted the verifier's doubt
+    (measured: 23 of 24 events within 1 s of a drag to that same slot).
+    """
+    before = ready_obs([customer("c0", [("burger", 1)]), customer("c1", [("burger", 1)])],
+                       {"burger": [(1115, 570), (1305, 565)]})
+    # c0's card is gone in the post-gesture frame: served or expired, not provable.
+    after = GameObservation(customers=[customer("c1", [("burger", 1)])])
+    scheduler = Scheduler(Planner(book("burger")))
+    agent = CookingAgent(SimpleNamespace(capture=lambda: object()),
+                         ScriptedDetector([before, after, after]),
+                         scheduler, BatchExecutor(after_frame=object()),
+                         {"round_seconds_default": 0, "session_seconds": 0})
+
+    agent.step()                      # serve c0, verdict card_disappeared
+    assert agent._serve_results and agent._serve_results[0]["evidence"] == "card_disappeared"
+    assert agent._ambiguous_served_customers == {"c0"}
+
+    agent.step()                      # the same card is still gone
+    assert agent.abandoned == [], "a served customer is not an abandonment"
+    assert agent.metrics["abandoned"] == 0
+    assert [e["customer"] for e in agent.exits_ambiguous] == ["c0"]
+    assert agent.metrics["exits_ambiguous"] == 1
+
+
 # ------------------------------------------------------------- one whole tick
 class BatchExecutor:
     """Stands in for the drag executor: one batch, one after-frame."""

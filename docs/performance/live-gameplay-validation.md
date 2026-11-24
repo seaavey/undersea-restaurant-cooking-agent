@@ -113,9 +113,13 @@ customer — a card there is repeatedly mis-identified or mis-read.
 | customer_slot_1 |            2 |
 | customer_slot_2 |            3 |
 
-Abandonment is the scheduler giving up on a card, usually when no validated
-recipe matches the detected items or the card's items keep changing between
-frames.
+Abandonment is bookkeeping, not a scheduler decision: there is no give-up action
+(`docs/performance/post-gameplay-forensics.md` §5). It counts a card that was
+present on one frame and absent on the next without the agent booking a delivery
+— and this round's ten are exactly that shape, 13.7-36.5 s after the last serve
+to that slot. Since the 2026-11-24 split, a departure that _does_ follow the
+agent's own drag is counted as `exit_ambiguous` instead, so this number no
+longer absorbs ambiguous serves.
 
 ### 6.3 Stations left running at round end
 

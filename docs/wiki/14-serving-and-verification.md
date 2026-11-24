@@ -43,8 +43,21 @@ A batch is still one `SERVE_CUSTOMER` action, with
   `runtime.serve_batch_gap_seconds`) and captures once.
 - **Agent** (`CookingAgent._confirm_serve`): re-detects the single after-frame
   and emits one verdict per attempted customer. Only customers whose card shows
-  a semantic change are booked as delivered; the rest stay `unknown` and the
-  customer is not marked abandoned if their card vanished after a drag.
+  a semantic change are booked as delivered; the rest stay `unknown`.
+- **Departures** (`CookingAgent._track_customer_exits`): three separate buckets,
+  because the pixels support three different claims.
+  - A customer booked as delivered and now gone is a delivery — not counted.
+  - A customer the agent dragged food onto whose card the verifier found already
+    gone (`card_disappeared`) is `customer_exit_ambiguous` / `exits_ambiguous`:
+    "served" and "expired at that instant" are the same pixels, so the round log
+    keeps it out of `abandoned` instead of counting the verifier's doubt as a
+    walk-out. The mark covers exactly one departure observation — a card still
+    visible on the next tick spends it, so a later exit in that recycled slot is
+    a real walk-out.
+  - Every other vanished card is `customer_abandoned`. Measured before this
+    split: 152 events across ten saved rounds, of which **113** landed within 1
+    s (0.06-1.00 s) of the agent's own drag to that very slot. The 2026-11-24
+    12:40 round alone was 23 of 24.
 - **Recreate**: with `runtime.recreate_on_serve: true` (the shipped config) each
   serve rebuilds its dish **immediately after that drag**, in the same
   `adb shell` call: drag → 80 ms pause → that station's refill taps → next drag.

@@ -124,6 +124,13 @@ class CookingAgent:
         # Customers this agent just served. Their card disappearing is a
         # delivery, not a walk-out. A set because one batch can serve three.
         self._last_served_customers: set[str] = set()
+        # Customers a dispatched gesture was aimed at, whose own verdict was
+        # `card_disappeared`: the serve may have landed, or the card expired, and
+        # the pixels do not separate those. A departure here is evidence-poor,
+        # not a walk-out, so it is counted apart from `abandoned` instead of
+        # being booked as a customer who left unserved.
+        self._ambiguous_served_customers: set[str] = set()
+        self.exits_ambiguous: list[dict[str, Any]] = []
         self.transitions: list[tuple[float, State, State, str]] = []
         # Per-tick latency instrumentation. `recorder` is optional so callers that
         # do not benchmark (every existing test, the navigator) pay nothing.
@@ -150,6 +157,7 @@ class CookingAgent:
             "serve_verification_checks": 0,
             "serve_verification_retries": 0,
             "abandoned": 0,
+            "exits_ambiguous": 0,
             "recoveries": 0,
             "jev_calls": 0,
             "jev_fallbacks": 0,
@@ -403,6 +411,16 @@ class CookingAgent:
                 # Remember who we just served: their card disappearing is a
                 # delivery, not an abandoned order.
                 self._last_served_customers.update(c for c, _ in self._serve_confirmed)
+            if action.type == "SERVE_CUSTOMER" and getattr(execution, "dispatched", False):
+                # A dropped dish whose card was already gone at verification is
+                # evidence-poor, not proof of failure: the serve may have landed
+                # or the order expired. Book that customer as ambiguous so the
+                # next tick does not report their departure as a walk-out the
+                # agent never attempted to serve.
+                self._ambiguous_served_customers.update(
+                    result["customer"] for result in self._serve_results
+                    if result.get("evidence") == "card_disappeared"
+                )
             if ok and action.type == "SERVE_CUSTOMER" and self._last_serve_card_gone and action.customer:
                 st = getattr(self.scheduler, "state", None)
                 if st is not None:
@@ -639,6 +657,15 @@ class CookingAgent:
         remove the card, which is why the served ids are cleared here before the
         comparison. A batch serve can exempt several customers at once.
 
+        A third case is *not* an abandonment and must not be counted as one: the
+        agent dropped food on that customer and the verifier saw the card already
+        gone (`card_disappeared`). "Served" and "expired just then" are the same
+        pixels, so the departure is reported as `customer_exit_ambiguous` and
+        kept out of `abandoned`. Folding it in measured the verifier's doubt as a
+        walk-out: on the 2026-11-24 12:40 round, 23 of 24 abandons happened
+        0.06-0.99 s after a drag to that very slot, while the game's own panel
+        reported 40 items served against the agent's 14 proven serves.
+
         Only real gameplay frames are counted. The entry page, the round-end
         overlay and any frame where the gameplay clock is absent show no cards at
         all, and treating that as "everyone left" would invent abandonments.
@@ -656,6 +683,7 @@ class CookingAgent:
             # on the next gameplay frame either.
             self._seen_customers = current
             self._last_served_customers.clear()
+            self._ambiguous_served_customers.clear()
             return
         for cid in sorted(gone):
             if cid in self._last_served_customers:
@@ -663,6 +691,20 @@ class CookingAgent:
                 # exemption is spent. Keeping it would also exempt the *next*
                 # customer that reuses this slot id.
                 self._last_served_customers.discard(cid)
+                self._ambiguous_served_customers.discard(cid)
+                continue
+            if cid in self._ambiguous_served_customers:
+                # We did serve this customer; only the proof was ambiguous. Their
+                # exit is spent evidence, not an unserved walk-out.
+                self._ambiguous_served_customers.discard(cid)
+                self.exits_ambiguous.append({
+                    "customer": cid,
+                    "t": round(self.clock.now(), 3),
+                    "frame": self.metrics["frames"],
+                })
+                self.metrics["exits_ambiguous"] += 1
+                self.log("customer_exit_ambiguous", {"customer": cid,
+                                                     "frame": self.metrics["frames"]})
                 continue
             self.abandoned.append({
                 "customer": cid,
@@ -673,6 +715,14 @@ class CookingAgent:
             self.log("customer_abandoned", {"customer": cid,
                                             "frame": self.metrics["frames"]})
         self._seen_customers = current
+        # A mark explains exactly ONE departure observation: the card the
+        # verifier found already gone. One still marked here means the card was
+        # visible again in this frame, so the drag did not serve them — a later
+        # departure is a real walk-out and must not inherit the exemption. This
+        # is the same false-exemption bug as keeping a served id forever, and it
+        # was measured: on the 12:40 round the marked slot was seen present again
+        # before its departure 17 of 33 times.
+        self._ambiguous_served_customers.clear()
 
     def _gameplay_visible(self) -> bool:
         """True when the current frame is gameplay rather than a menu/overlay."""
@@ -833,6 +883,7 @@ class CookingAgent:
             "pending_jobs": self.scheduler.pending_jobs(),
             "failures": dict(self.scheduler.failures),
             "abandoned": list(self.abandoned),
+            "exits_ambiguous": list(self.exits_ambiguous),
             "transitions": [(round(t, 2), a.value, b.value, why) for t, a, b, why in self.transitions[-12:]],
         }
         if self.recorder is not None:
