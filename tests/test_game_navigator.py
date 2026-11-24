@@ -8,7 +8,11 @@ template box that still agrees with its own calibration geometry.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
+import pytest
+
 from core.game_navigator import (EVENT_MENU, GAMEPLAY_CONFIRMED,
                                  INVITE_POPUP, LOBBY, ROUND_END,
                                  UNDERSEA_RESTAURANT, GameNavigator,
@@ -126,6 +130,25 @@ def _nav(scores, frames=None, forbidden=None, visual_advisor=None, ticket_reader
 
 
 # --------------------------------------------------------------- classification
+CLOCK_BADGE_FRAME = (Path(__file__).resolve().parents[1] / "logs" / "capture" /
+                     "navigator" / "20261123-221005" / "002_unknown_TAP_MULAI.png")
+
+
+@pytest.mark.skipif(not CLOCK_BADGE_FRAME.exists(),
+                    reason="post-Mulai capture not present (logs/ is gitignored)")
+def test_live_event_clock_badge_scale_matches_post_mulai_gameplay_capture():
+    import cv2
+    from core.vision_engine import TemplateLibrary, VisionEngine
+
+    img = cv2.imread(str(CLOCK_BADGE_FRAME))
+    assert img is not None, "post-Mulai capture required for this regression"
+    nav, _ = _nav({})
+    nav.engine = VisionEngine(TemplateLibrary("assets/templates"))
+    state, signals = nav.observe(img)
+    assert signals["nav:gameplay_clock"].confidence >= 0.85
+    assert state == GAMEPLAY_CONFIRMED
+
+
 def test_gameplay_clock_outranks_every_lobby_signal():
     nav, _ = _nav({"nav:gameplay_clock": 0.99, "button:mulai": 0.99,
                    "nav:event": 0.99, "nav:popup_close": 0.0})
@@ -144,6 +167,16 @@ def test_popup_outranks_lobby_because_event_correlates_through_the_overlay():
 def test_mulai_presence_means_undersea_entry_page():
     nav, _ = _nav({"nav:gameplay_clock": 0.0, "button:mulai": 0.856,
                    "nav:event": 0.381, "nav:popup_close": 0.569})
+    state, _ = nav.observe(_frame())
+    assert state == UNDERSEA_RESTAURANT
+
+
+def test_restaurant_entry_button_outranks_persistent_restaurant_sidebar_tab():
+    # The sidebar selection remains visible on the restaurant page, so it is
+    # weaker evidence than the measured Mulai button.
+    nav, _ = _nav({"nav:gameplay_clock": 0.0, "button:mulai": 0.925,
+                   "nav:event": 0.0, "nav:popup_close": 0.0,
+                   "nav:event_resto_tab": 0.925})
     state, _ = nav.observe(_frame())
     assert state == UNDERSEA_RESTAURANT
 

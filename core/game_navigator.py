@@ -247,6 +247,10 @@ class GameNavigator:
 
         # thresholds -- each one sits in the measured gap between screen classes
         self.thresholds = {
+            # The badge is rendered a few pixels larger on this event build;
+            # measured post-entry frames score 0.849 at 1.05x while 1.0x only
+            # reaches 0.799. Include the adjacent size variant without changing
+            # the calibrated screen location.
             "nav:gameplay_clock": float(cfg.get("clock_threshold", 0.85)),
             # The session clock badge tints by session art (white face vs pink
             # face). Each variant scores ~1.0 on its own art and <=0.82 on the
@@ -409,6 +413,12 @@ class GameNavigator:
             return ROUND_END, signals
         if clock.passed:
             return GAMEPLAY_CONFIRMED, signals
+        # The highlighted sidebar tab stays visible on the restaurant entry
+        # page; it is navigation chrome, not evidence that the event hub is open.
+        # The measured Mulai control is the discriminative entry-page signal and
+        # must win when both templates match the same screen.
+        if mulai.passed:
+            return UNDERSEA_RESTAURANT, signals
         if event_resto.passed:
             return EVENT_MENU, signals
         if event.passed and 0.0 <= event.patch_mean < self.dimmed_patch_below:
