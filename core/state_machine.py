@@ -109,6 +109,8 @@ class CookingAgent:
         # the action, so a three-customer batch is three serves.
         self._serve_results: list[dict[str, Any]] = []
         self._serve_confirmed: list[tuple[str, str | None]] = []
+        #: `ready_sources` as the planner saw them, snapshotted before a gesture.
+        self._pre_serve_sources: dict[str, list[list[int]]] = {}
         # Customers seen in the previous frame. A card that vanishes without the
         # agent serving it is an abandoned order (the user's "customer kabur"),
         # which no metric counted before.
@@ -334,6 +336,13 @@ class CookingAgent:
                     self.recorder.count("commands")
 
             self._set(State.ACT, action.type)
+            # Snapshot what the planner saw BEFORE the gesture, while
+            # self.observation is still the pre-serve frame. Reading it after
+            # `_confirm_serve` logged the post-serve counter instead, which made
+            # every drag look like it came from a point the detector never
+            # reported (measured on the 2026-11-24 12:27 round: 12 of 12 pizza
+            # drags "not in list" purely because of the capture order).
+            self._pre_serve_sources = self._log_ready_sources()
             t_action = time.perf_counter_ns()
             execution = self.executor.execute(action, self.observation.as_dict(), frame=self.frame)
             if action.type not in {"WAIT", "REOBSERVE"}:
@@ -417,7 +426,7 @@ class CookingAgent:
             payload = execution.as_dict() if hasattr(execution, "as_dict") else {"raw": str(execution)}
             if action.type == "SERVE_CUSTOMER" and self._serve_results:
                 payload["serve_results"] = self._serve_results
-                payload["ready_sources"] = self._log_ready_sources()
+                payload["ready_sources"] = self._pre_serve_sources
             self.log("action", {"result": payload})
 
             if self._actions_since_resync >= self.max_actions_before_resync:

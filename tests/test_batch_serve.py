@@ -484,3 +484,34 @@ def test_logging_sources_never_changes_a_decision():
     after = planner().plan(observation, WorldState(), now=0.0)
 
     assert (before.type, before.params) == (after.type, after.params)
+
+
+def test_the_logged_sources_are_the_ones_the_planner_saw_before_the_gesture():
+    """The snapshot must be taken BEFORE the drag, not after the after-frame.
+
+    Reading it after `_confirm_serve` logged the post-serve counter, so on the
+    2026-11-24 12:27 round all 12 pizza drags looked like they came from a
+    point the detector never reported. That was a capture-order bug in the
+    instrumentation, not a planner bug.
+    """
+    before = ready_obs(
+        [customer("c0", [("burger", 1)])],
+        {"burger": [(1115, 570)], "pizza": [(754, 559), (754, 612)]},
+    )
+    after = GameObservation(customers=[customer("c0", [])])
+
+    scheduler = Scheduler(Planner(book("burger", "pizza")))
+    executor = BatchExecutor(after_frame=object())
+    agent = CookingAgent(SimpleNamespace(capture=lambda: object()),
+                         ScriptedDetector([before, after]), scheduler, executor,
+                         {"round_seconds_default": 0, "session_seconds": 0})
+
+    logged = {}
+    agent.log = lambda kind, extra=None, **kw: logged.setdefault(kind, extra)
+    agent.step()
+
+    payload = logged["action"]["result"]
+    assert payload["ready_sources"]["burger"] == [[1115, 570]], (
+        "the snapshot must show what was on the counter before the serve"
+    )
+    assert payload["ready_sources"]["pizza"] == [[754, 559], [754, 612]]
