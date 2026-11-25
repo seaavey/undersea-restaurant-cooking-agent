@@ -243,8 +243,16 @@ class LatestFrameBuffer:
     backlog of old screens, and a newer frame always supersedes an older one for
     a *new* decision.
 
-    `publish` copies the pixels, so a producer reusing its decode buffer cannot
-    mutate an array a consumer is still reading.
+    Ownership
+    ---------
+    `publish(..., intent="copy")` (the default) copies the pixels, so a producer
+    that reuses its decode buffer cannot mutate an array a consumer is still
+    reading. `intent="adopt"` skips that copy and transfers ownership to the
+    buffer instead: the caller must not touch or reuse the array afterwards.
+
+    The copy is not free — measured 0.557 ms and 3.3 MiB of peak RSS per frame at
+    1612x720. It is therefore skipped only where ownership genuinely transfers,
+    which is a per-call-site decision and must be justified at the call site.
     """
 
     def __init__(self, capacity: int = 1):
@@ -254,6 +262,8 @@ class LatestFrameBuffer:
         self._sequence = 0
         self._consumed = 0
         self._closed = False
+        self.copies = 0
+        self.adoptions = 0
 
     @property
     def sequence(self) -> int:
@@ -267,8 +277,17 @@ class LatestFrameBuffer:
 
     def publish(self, bgr, captured_at: float | None = None, *,
                 width: int = 0, height: int = 0, source: str = "",
-                decode_seconds: float = 0.0) -> None:
-        pixels = bgr.copy() if hasattr(bgr, "copy") else bgr
+                decode_seconds: float = 0.0, intent: str = "copy") -> None:
+        if intent not in ("copy", "adopt"):
+            raise ValueError(f"unknown publish intent {intent!r}")
+        if intent == "adopt":
+            if not hasattr(bgr, "shape"):
+                raise ValueError("intent='adopt' requires a real array")
+            pixels = bgr
+            self.adoptions += 1
+        else:
+            pixels = bgr.copy() if hasattr(bgr, "copy") else bgr
+            self.copies += 1
         with self._condition:
             self._sequence += 1
             if hasattr(pixels, "shape"):
@@ -654,8 +673,15 @@ class ScrcpyStreamCapture:
                 pixels = np.frombuffer(bytes(raw), dtype=np.uint8).reshape(
                     decoded_height, decoded_width, 3).copy()
                 self._last_decode_seconds = time.monotonic() - started
+                # `intent="adopt"`: the copy above is mandatory (`np.frombuffer` is
+                # a view over `bytes(raw)`, so without it every published frame
+                # would alias one buffer), and `pixels` is never read or mutated
+                # again on this thread after this line. Ownership therefore
+                # transfers cleanly and the buffer's own copy would be a second
+                # full-frame memcpy — measured 0.557 ms / 3.3 MiB per frame.
                 self.buffer.publish(pixels, source=self.name,
-                                    decode_seconds=self._last_decode_seconds)
+                                    decode_seconds=self._last_decode_seconds,
+                                    intent="adopt")
         except Exception as exc:  # noqa: BLE001 - surfaced through capture()
             if not self._stop.is_set():
                 self._error = exc
@@ -849,8 +875,13 @@ class AsyncCapture:
                     continue
                 self._error = None
                 self._last_record = record
+                # NOT adopted: `record` stays referenced in `self._last_record`, so
+                # the producer has not given up ownership. The copy is what keeps a
+                # future reuse of that array from rewriting a frame a consumer is
+                # reading.
                 self.buffer.publish(record.bgr, width=record.width,
-                                    height=record.height, source=record.source)
+                                    height=record.height, source=record.source,
+                                    intent="copy")
                 if self.poll_interval:
                     self._stop.wait(self.poll_interval)
         finally:
