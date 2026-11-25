@@ -8,15 +8,22 @@ Device: `10608373C6104128`, `usb:1-6`, awake and unlocked, battery 75 %, 34 °C,
 
 ## Results
 
-| provider | run                | frames |  fps | capture p50 |       c2d p50 |   c2d p95 | vision p50 | dropped | cpu% |
-| -------- | ------------------ | -----: | ---: | ----------: | ------------: | --------: | ---------: | ------: | ---: |
-| adb_raw  | 20 s               |     24 | 1.17 |    811.4 ms |  **854.1 ms** | 1007.1 ms |    43.3 ms |       0 | 15.6 |
-| adb_raw  | 15 s               |     19 | 1.24 |    805.3 ms |  **846.9 ms** | 1009.3 ms |    47.2 ms |       0 | 16.9 |
-| adb_raw  | 15 s               |     15 | 0.99 |    943.5 ms | **1029.7 ms** | 1251.7 ms |    86.2 ms |       0 | 15.1 |
-| scrcpy   | 20 s               |     45 | 2.24 |     0.02 ms |       86.8 ms | 2109.9 ms |    85.7 ms |     439 | 47.5 |
-| scrcpy   | 15 s               |     35 | 1.57 |     0.03 ms |       90.4 ms | 1529.3 ms |    90.0 ms |     427 | 37.7 |
-| scrcpy   | 15 s               |     29 | 1.86 |     0.03 ms |       74.3 ms | 1972.3 ms |    74.2 ms |     183 | 32.6 |
-| scrcpy   | 20 s, screen awake |     53 | 2.61 |     0.05 ms |      148.3 ms | 2112.2 ms |   146.2 ms |     487 | 65.8 |
+| provider | run                | frames |  fps | capture p50 |       c2d p50 |   c2d p95 | vision p50 | dropped | cpu% | errors |
+| -------- | ------------------ | -----: | ---: | ----------: | ------------: | --------: | ---------: | ------: | ---: | -----: |
+| adb_raw  | 20 s               |     24 | 1.17 |    811.4 ms |  **854.1 ms** | 1007.1 ms |    43.3 ms |       0 | 15.6 |      0 |
+| adb_raw  | 15 s               |     19 | 1.24 |    805.3 ms |  **846.9 ms** | 1009.3 ms |    47.2 ms |       0 | 16.9 |      0 |
+| adb_raw  | 15 s               |     15 | 0.99 |    943.5 ms | **1029.7 ms** | 1251.7 ms |    86.2 ms |       0 | 15.1 |      0 |
+| scrcpy   | 20 s               |     45 | 2.24 |     0.02 ms |       86.8 ms | 2109.9 ms |    85.7 ms |     439 | 47.5 |      0 |
+| scrcpy   | 15 s               |     35 | 1.57 |     0.03 ms |       90.4 ms | 1529.3 ms |    90.0 ms |     427 | 37.7 |  **1** |
+| scrcpy   | 15 s               |     29 | 1.86 |     0.03 ms |       74.3 ms | 1972.3 ms |    74.2 ms |     183 | 32.6 |      0 |
+| scrcpy   | 20 s, screen awake |     53 | 2.61 |     0.05 ms |      148.3 ms | 2112.2 ms |   146.2 ms |     487 | 65.8 |      0 |
+
+One scrcpy run recorded a single capture error. It is kept in the table rather
+than dropped: the harness counts an error and keeps going unless three occur
+consecutively, so one error here is most consistent with the screen having
+entered its 60 s sleep mid-run (the failure mode documented below) rather than
+with a flaky stream. It is not explained with certainty, and this table does not
+claim it is.
 
 USB ADB raw reproduces the 2026-11-23 USB session closely (c2d p50 854 ms here
 vs 873.8 ms then), which is the check that the transport is healthy and these
