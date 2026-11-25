@@ -271,3 +271,63 @@ be preserved, is not justified.
 `import main` costs **334 ms**, of which `cv2` is 153 ms and `numpy` 116 ms.
 That is the fixed cost of being an OpenCV program, not an avoidable startup
 import; the CLI pays it once per invocation and a round lasts ~120 s.
+
+## Serve verification: infrastructure, no invented labels (Phase 8 / Priority 5)
+
+The honest current state of the metric, from the 45 saved rounds:
+
+| fact                     | value                                |
+| ------------------------ | ------------------------------------ |
+| `serve_verify` checks    | 1474 `after_frame` / 98 `recapture`  |
+| `SERVE_CUSTOMER` actions | 1916 across 45 rounds                |
+| per-customer verdicts    | a large share are `card_disappeared` |
+
+`card_disappeared` cannot separate "served" from "expired at that instant", so
+precision and recall are **not measurable** from the logs. What was built
+instead:
+
+- `core/serve_annotation.py` — schema `serve-annotation/1`, strict validation,
+  and the cross-tab/accuracy arithmetic. It **refuses** a label stronger than
+  its evidence, refuses `annotator: agent`, and reports an all-`unscored` file
+  as `ABSENT GROUND TRUTH`, never as 0 % accuracy.
+- `tools/pair_serve_evidence.py` — pairs each `SERVE_CUSTOMER` action with the
+  before/after frames an annotator must compare. On round `…-151735-200387` it
+  produced **52 work items, 52 with a frame pair, 0 labels**.
+- `tools/evaluate_serve_labels.py` — cross-tab plus precision/recall, with a
+  20-comparison sample floor and a separate bucket for agent conservatism
+  (`unknown_but_success`), which must not be charged as a false positive.
+- `docs/serve-annotation.md` — the workflow and the label table.
+
+Two real bugs were caught while building it, both in the reporting arithmetic:
+
+1. the cross-tab is keyed by **human label** (rows) with the agent's bucket as
+   columns; reading it the other way reported the row total as the claim total;
+2. `precision` must be `agreed / claimed`, and `recall` `agreed / confirmed`,
+   with `agreed` a single cell — using a row sum for either silently inflates
+   both.
+
+**No label has been written into the repository.** The 52 work items stay
+`unscored` until a human judges them; a synthetic label set exists only inside a
+test that exercises the arithmetic.
+
+## Offline reliability (Priority 6)
+
+`tests/test_offline_reliability.py`, 8 tests, no skips:
+
+- the scheduler produces a byte-identical action for the same observation across
+  repeated construction, and its 500th decision does not change the first;
+- 500 concurrent `request_advice` calls admit exactly 1 and count 499 as
+  in-flight rejections (queue saturation cannot grow);
+- 5000 journal writes + 5000 latency samples leave `LatencyRecorder` capped at
+  its ring size, with the journal asserted as one line per record (it is durable
+  evidence, not a cache);
+- 40 engine lifecycles leak neither threads nor descriptors;
+- a dead transport degrades to the deterministic action in both modes and does
+  not poison the next request;
+- a saved round's per-tick customer sets replay identically through two
+  schedulers.
+
+`tools/verify_order_scales.py` now also reports **coverage**: of the 208
+landscape frames, **128 actually contain an order icon** — the rest are
+entry/lobby/overlay frames. The 208/208 equivalence still holds, but it is now
+stated as 208 frames rather than implied to be 208 gameplay frames.
