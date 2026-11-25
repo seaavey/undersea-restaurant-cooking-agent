@@ -642,17 +642,23 @@ class ScrcpyStreamCapture:
         # ("Stream #0:0: Video: rawvideo ..., 1600x720"), which is authoritative
         # for the exact bytes it is about to write to stdout. Waiting for that
         # line is bounded by the same startup timeout as the first frame.
-        if not self._ffmpeg_geometry_ready.wait(timeout=self.startup_timeout):
-            if self._stop.is_set():
-                return
-            raise StreamInterrupted(
-                "ffmpeg did not report a frame geometry within "
-                f"{self.startup_timeout:.1f}s; refusing to assume the calibrated "
-                f"{self.width}x{self.height}")
-        decoded_width, decoded_height = self._decoded_geometry()
-        frame_size = decoded_width * decoded_height * 3
-        self.decoded_size = (decoded_width, decoded_height)
+        # Everything from here on can fail, and every failure must be recorded in
+        # `self._error` so `capture()` raises it on the caller's thread. The
+        # geometry wait used to sit outside the try, so a stream that never
+        # reported its geometry killed the decoder thread silently: the thread
+        # raised, `self._error` stayed None, and `capture()` kept returning the
+        # last frame as if nothing had happened.
         try:
+            if not self._ffmpeg_geometry_ready.wait(timeout=self.startup_timeout):
+                if self._stop.is_set():
+                    return
+                raise StreamInterrupted(
+                    "ffmpeg did not report a frame geometry within "
+                    f"{self.startup_timeout:.1f}s; refusing to assume the calibrated "
+                    f"{self.width}x{self.height}")
+            decoded_width, decoded_height = self._decoded_geometry()
+            frame_size = decoded_width * decoded_height * 3
+            self.decoded_size = (decoded_width, decoded_height)
             while not self._stop.is_set():
                 started = time.monotonic()
                 raw = bytearray()
