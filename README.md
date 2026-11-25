@@ -1,98 +1,63 @@
 # MLBB Undersea Restaurant Cooking Agent
 
-Research-backed Python/ADB + OpenCV prototype for the MLBB × SpongeBob minigame.
+A Python and OpenCV research prototype for observing the MLBB Undersea Restaurant minigame on Android and evaluating screenshot-driven automation.
 
-**Status: research and detection prototype — not a working autonomous cooking
-bot.** The suite currently reports 415 passing and 29 skipped tests, but the
-full cooking flow has not been verified on a live round.
+> [!WARNING]
+> Live gameplay can spend tickets. Dry-run is the default. Do not enable live actions without explicit approval; treat unverified game states as `UNVERIFIED`.
 
-## Current capabilities
+![Recorded Undersea Restaurant kitchen frame](assets/reference/real_session/frame_kitchen_empty.png)
 
-- Android screenshots, taps, swipes, lobby entry, ticket-safe passive recording.
-- Six order icon templates and order-card urgency meter in real device frames.
-- Three interchangeable capture providers: ADB PNG, ADB raw (default) and an
-  opt-in persistent scrcpy H.264 stream decoded off-thread — see
-  [`docs/performance/scrcpy-benchmark.md`](docs/performance/scrcpy-benchmark.md).
-- Offline analysis/replay tools and optional Jev decision adapter (off by
-  default).
-- Per-stage latency instrumentation (capture / vision / plan / dispatch /
-  verify) with p50-p99 reporting, exposed by `tools/benchmark_capture.py`.
+## Quick start
 
-## Capture providers
+The project is measured on Arch Linux with Python 3.14 and an itel P661N running Android 13. Other devices and host setups may need calibration.
 
-`capture.backend` in `config.yaml`:
-
-| value           | path                                               | status                                 |
-| --------------- | -------------------------------------------------- | -------------------------------------- |
-| `adb` (default) | raw screencap when `raw_screencap: true`, else PNG | proven on device                       |
-| `adb_raw`       | force the uncompressed RGBA screencap              | proven on device                       |
-| `adb_png`       | force the PNG screencap                            | proven on device                       |
-| `scrcpy`        | persistent H.264 → ffmpeg → BGR, latest-frame-only | **measured on device: GO for capture** |
-
-The scrcpy provider is read-only (`--no-control` always), decodes in a
-background thread into a one-frame buffer, rejects frames that violate the
-freshness policy, and maps coordinates when the stream is not the calibrated
-size. On the itel P661N it measured **c2d p50 163 ms / p95 244 ms** against
-**874 / 1001 ms** for `adb_raw` (5 alternating 60 s runs each) at the cost of
-**173% vs 37%** of one core. Full evidence:
-`docs/performance/real-device-validation.md`.
-
-Note: this device streams **1600x720**, not 1612x720 (MediaCodec aligns width to
-16). The provider reads the real geometry from ffmpeg and declares
-`meta["display_size"]`, so taps are mapped rather than assumed.
+You need Python, Android Platform Tools (`adb`), and an authorized Android device for device checks.
 
 ```bash
-# opt in for one run
-.venv/bin/python tools/benchmark_capture.py --provider scrcpy --duration 30
-# switch the agent to it (then back to `adb` to revert)
-sed -i 's/^  backend: adb/  backend: scrcpy/' config.yaml
+git clone https://github.com/seaavey/mlbb-cooking-agent.git
+cd mlbb-cooking-agent
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+adb devices -l
+.venv/bin/python main.py doctor
 ```
 
-## Not ready yet
-
-- Station templates and calibrated gesture endpoints are missing.
-- There is no locally validated recipe.
-- Serving is likely drag-to-customer, but no verified manual demonstration is
-  recorded.
-- ADB capture is the measured ceiling: 0.49–0.57 s/frame raw, 0.85–1.00 s/frame
-  PNG (historical, not re-measured this run). The scrcpy provider exists to
-  attack that number but has not been measured on the device yet.
-- `JevClient` and `DecisionEngine` require provider contract and candidate-ID
-  tests.
-
-## Research
-
-Read [`CONTEXT.md`](CONTEXT.md),
-[wiki roadmap](docs/wiki/09-roadmap-and-gaps.md),
-[2026 gameplay research](docs/wiki/11-2026-gameplay-knowledge.md) and
-[structured knowledge YAML](assets/knowledge/undersea_restaurant_2026.yaml).
-External claims **must not** silently become executable recipes.
-
-## Setup on Arch Linux
+`doctor` reports environment and device preflight results. To inspect a session without sending gestures, run:
 
 ```bash
-sudo pacman -S android-tools scrcpy ffmpeg python
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-adb devices
-python main.py doctor
+.venv/bin/python main.py run --dry-run
 ```
 
-For controlled observation, use `python main.py record --seconds 60` after
-connecting and authorizing the device. The default run uses dry-run mode; keep
-this setting until a recipe and gestures are validated.
+## What it does
 
-## Tests
+- Captures Android screens through ADB, with an optional read-only scrcpy video capture provider.
+- Reads order cards and urgency meters, and analyzes kitchen and station imagery from calibrated regions.
+- Provides offline recording replay and station-analysis tools for evidence-based development.
+- Includes a deterministic scheduler, action verification, and an optional decision-advisor integration.
 
-```bash
-python -m pytest tests/ -q
-```
-
-These tests exercise core logic and saved fixtures; they are **not** proof that
-a live restaurant round can be completed autonomously.
+Some station and product states still need direct evidence. The fryer detector deliberately reports `idle` or `occupied`; it does not infer `cooking` or `ready`. Grill and soda remain uncalibrated. See the [fryer evidence](docs/state_evidence_fryer.md), [product evidence](docs/state_evidence_products.md), and [roadmap](docs/wiki/09-roadmap-and-gaps.md).
 
 ## Safety
 
-Do not automatically start extra rounds, consume tickets, perform purchases, or
-modify the game. Unofficial game automation can lead to account sanctions.
+The checked-in configuration uses `runtime.dry_run: true`. Ticket spending is disabled by default, purchase and payment UI is blocked, and force-stopping the game is disabled. A dry-run result reports detection; it does not prove that the game was entered. Review [AGENTS.md](AGENTS.md) before changing safety behavior.
+
+> [!CAUTION]
+> This is an unofficial script, not an official MLBB product. It does not guarantee account safety; using it may result in account restrictions or a ban. Use it at your own risk. The author is not responsible for consequences resulting from its use.
+
+## Documentation
+
+- [Device and ADB setup](docs/wiki/01-device-and-adb.md)
+- [Vision and templates](docs/wiki/02-vision-and-templates.md)
+- [Stations and recipes](docs/wiki/04-stations-and-recipes.md)
+- [Recording and offline analysis](docs/wiki/06-recording-and-analysis.md)
+- [Performance measurements](docs/performance/real-device-validation.md)
+
+## Tests
+
+Run the offline regression suite with:
+
+```bash
+.venv/bin/python -m pytest -q
+```
+
+Saved-frame and unit tests do not establish that an autonomous live round is safe or complete.

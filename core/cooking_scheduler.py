@@ -151,7 +151,7 @@ class WorldState:
 
     def __init__(self):
         self.station_jobs: dict[str, dict[str, Any]] = {}
-        self.served: dict[str, float] = {}
+        self.served: dict[tuple[str, str], float] = {}
         self.delivered: dict[str, dict[str, int]] = {}
         self.blocked_until: dict[str, float] = {}
         self.blocked_reason: dict[str, str] = {}
@@ -182,22 +182,31 @@ class WorldState:
             return
         counts = self.delivered.setdefault(customer, {})
         counts[item] = counts.get(item, 0) + 1
-        self.served.setdefault(customer, now)
+        self.served[(customer, item)] = now
         self.total_served[item] = self.total_served.get(item, 0) + 1
 
     def delivered_count(self, customer: str, item: str) -> int:
         return self.delivered.get(customer, {}).get(item, 0)
 
-    def recently_served(self, customer: str, now: float, window: float) -> bool:
-        ts = self.served.get(customer)
-        return ts is not None and (now - ts) < window
+    def recently_served(self, customer: str, now: float, window: float,
+                        item: str | None = None) -> bool:
+        if item is not None:
+            ts = self.served.get((customer, item))
+            return ts is not None and (now - ts) < window
+        return any(cid == customer and (now - ts) < window
+                   for (cid, _), ts in self.served.items())
+
+    def clear_customer(self, customer: str) -> None:
+        self.delivered.pop(customer, None)
+        for key in [key for key in self.served if key[0] == customer]:
+            self.served.pop(key, None)
 
     def prune_customers(self, active_ids: set[str]) -> None:
         """Forget delivery/dedupe state for customers no longer present."""
         for cid in [k for k in self.delivered if k not in active_ids]:
             self.delivered.pop(cid, None)
-        for cid in [k for k in self.served if k not in active_ids]:
-            self.served.pop(cid, None)
+        for key in [k for k in self.served if k[0] not in active_ids]:
+            self.served.pop(key, None)
 
     # --------------------------------------------------------------- blocks
     def block(self, key: str, now: float, seconds: float, reason: str) -> None:
@@ -588,12 +597,13 @@ class Planner:
                 break
             if not customer.items:
                 continue
-            if state.recently_served(customer.id, now, self.serve_dedupe_window):
-                continue
             for entry in customer.items:
                 outstanding = entry.outstanding
                 already = state.delivered_count(customer.id, entry.food)
                 if outstanding <= already:
+                    continue
+                if state.recently_served(customer.id, now, self.serve_dedupe_window,
+                                         item=entry.food):
                     continue
                 if not self._food_available(entry.food):
                     continue
@@ -770,7 +780,13 @@ class Planner:
             if not self._station_compatible(station.id, wanted):
                 continue
             job = state.station_jobs.get(station.id)
-            if job and not job.get("finished"):
+            # Oven jobs are tracked per machine, but the detector supplies a
+            # tap sequence from the specific shelves it currently sees empty.
+            # That visual evidence is stronger than the machine-wide hold: a
+            # baking pizza on one shelf must not block loading another empty
+            # shelf. Other stations keep the measured anti-thrash hold.
+            has_empty_oven_shelf = station.id == "oven" and bool(station.tap_sequence)
+            if job and not job.get("finished") and not has_empty_oven_shelf:
                 eta = job.get("eta")
                 if eta is None or now < eta:
                     continue

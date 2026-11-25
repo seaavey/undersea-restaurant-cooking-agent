@@ -431,7 +431,16 @@ class CookingAgent:
                     self.metrics[bucket] += 1
                     if result["ok"]:
                         self._serve_confirmed.append((result["customer"], result["item"]))
-            self.scheduler.note_result(action, ok, now=self.clock.now(),
+            ambiguous_serve = (
+                action.type == "SERVE_CUSTOMER"
+                and bool(self._serve_results)
+                and all(result.get("evidence") == "card_disappeared"
+                        for result in self._serve_results)
+            )
+            # A vanished card means the drag may have landed or the order may
+            # have expired. Keep it visible in serve metrics, but don't count
+            # it as a repeatable execution failure and back off the target.
+            self.scheduler.note_result(action, ok or ambiguous_serve, now=self.clock.now(),
                                        served=self._serve_confirmed if action.type == "SERVE_CUSTOMER" else None)
             if ok and action.type == "SERVE_CUSTOMER":
                 # Remember who we just served: their card disappearing is a
@@ -450,8 +459,7 @@ class CookingAgent:
             if ok and action.type == "SERVE_CUSTOMER" and self._last_serve_card_gone and action.customer:
                 st = getattr(self.scheduler, "state", None)
                 if st is not None:
-                    st.served.pop(action.customer, None)
-                    st.delivered.pop(action.customer, None)
+                    st.clear_customer(action.customer)
             if ok and action.type == "SERVE_CUSTOMER" and self._serve_confirmed:
                 self._prefetched_frame = getattr(execution, "after_frame", None)
                 self._prefetched_observation = self.observation
@@ -511,9 +519,69 @@ class CookingAgent:
         action = self.scheduler.decide(self.observation, deadlines, self.round_remaining())
         if self.decision_engine is not None:
             action = self._arbitrate(action)
+        if action.type == "WAIT":
+            self.log("wait_context", self._wait_context())
         if action.type in {"WAIT", "REOBSERVE"}:
             self.log("decide", {"action": action.as_dict()})
         return action
+
+    def _wait_context(self) -> dict[str, Any]:
+        """Capture why a no-op tick may leave visible orders waiting.
+
+        The planner returns WAIT after it finds no ready item to serve and no
+        eligible cooking action. Preserve the observed orders and station/job
+        state so offline logs can show which input made every candidate
+        ineligible instead of reducing the tick to `no_action`.
+        """
+        obs = self.observation
+        world = getattr(self.scheduler, "state", None)
+        planner = getattr(self.scheduler, "planner", None)
+        now = self.clock.now()
+        customers = []
+        delivered_count = getattr(world, "delivered_count", None)
+        for customer in (obs.customers if obs is not None else []):
+            outstanding = []
+            for entry in customer.items:
+                delivered = (delivered_count(customer.id, entry.food)
+                             if callable(delivered_count) else 0)
+                remaining = max(0, entry.outstanding - delivered)
+                if remaining:
+                    outstanding.append({"item": entry.food,
+                                        "outstanding": entry.outstanding,
+                                        "accounted_delivered": delivered,
+                                        "still_needed": remaining})
+            if outstanding:
+                customers.append({"customer": customer.id,
+                                  "items": outstanding,
+                                  "deadline_fill": customer.deadline_fill,
+                                  "deadline_confidence": round(customer.deadline_confidence, 3),
+                                  "order_confidence": round(customer.order_confidence, 3)})
+        blocked = {}
+        for key, until in (getattr(world, "blocked_until", {}) or {}).items():
+            if until > now:
+                blocked[key] = {"remaining_seconds": round(until - now, 2),
+                                "reason": getattr(world, "blocked_reason", {}).get(key, "")}
+        return {
+            "frame": obs.frame_index if obs is not None else None,
+            "customers_waiting": customers,
+            "stations": ([{"id": station.id, "state": station.state,
+                           "product": station.product,
+                           "confidence": round(station.confidence, 3),
+                           "progress": round(station.progress, 3),
+                           "tap_sequence_count": len(station.tap_sequence)}
+                          for station in obs.stations] if obs is not None else []),
+            "ready_items": list(obs.ready_items) if obs is not None else [],
+            "ready_source_counts": ({name: len(points) for name, points
+                                      in obs.ready_sources.items()}
+                                     if obs is not None else {}),
+            "shortages": list(obs.shortages) if obs is not None else [],
+            "busy_stations": (world.busy_stations(now) if world is not None else []),
+            "station_jobs": (world.station_jobs if world is not None else {}),
+            "blocked_actions": blocked,
+            "scheduler_failures": getattr(self.scheduler, "failures", {}),
+            "max_parallel_orders": getattr(planner, "max_parallel_orders", None),
+            "round_remaining": self.round_remaining(),
+        }
 
     def _arbitrate(self, action: Action) -> Action:
         """Let the advisor refine the deterministic action without stalling a tick.

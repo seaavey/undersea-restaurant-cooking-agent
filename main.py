@@ -859,6 +859,15 @@ def cmd_play(config, args, logger) -> int:
         bump += 1
         run_path = round_dir / f"play_round_events-{run_id}-{bump}.jsonl"
     round_jsonl = JsonlLog(run_path, new_run=True)
+    round_log_paths: list[Path] = []
+    active_round_jsonl: JsonlLog | None = None
+    active_round_number = 0
+
+    def write_round_event(kind: str, payload: dict) -> None:
+        event = {**payload, "round": active_round_number}
+        round_jsonl.write(kind, event)
+        if active_round_jsonl is not None:
+            active_round_jsonl.write(kind, event)
 
     recipes = RecipeBook(config.resolve_path(config.get("recipes.dir"))).load()
     usable = recipes.usable()
@@ -872,7 +881,7 @@ def cmd_play(config, args, logger) -> int:
                               config=config.section("runtime"),
                               anchors=Runner._anchors(profile),
                               journal=journal)
-    executor.tap_log_writer = lambda rec: round_jsonl.write("tap", rec)
+    executor.tap_log_writer = lambda rec: write_round_event("tap", rec)
 
     shop_state = None
     if config.get("shop.enabled", True):
@@ -912,7 +921,7 @@ def cmd_play(config, args, logger) -> int:
     orch_box: list[SessionOrchestrator] = []
 
     def _on_round_log(kind: str, extra: dict) -> None:
-        round_jsonl.write(kind, extra)
+        write_round_event(kind, extra)
         if kind == "action":
             res = extra.get("result", {})
             act = res.get("action", {})
@@ -926,6 +935,12 @@ def cmd_play(config, args, logger) -> int:
             logger.debug("ROUND %s %s", kind, extra)
 
     def round_runner() -> dict:
+        nonlocal active_round_jsonl, active_round_number
+        active_round_number = len(round_log_paths) + 1
+        round_path = round_dir / f"play_round_events-{run_id}-round-{active_round_number}.jsonl"
+        active_round_jsonl = JsonlLog(round_path, new_run=True)
+        round_log_paths.append(round_path)
+        write_round_event("round_start", {"round": active_round_number})
         detector._customer_ids.clear()
         detector.reset_stations()
         detector.tracker.reset()
@@ -961,7 +976,7 @@ def cmd_play(config, args, logger) -> int:
             sample = getattr(agent, "_clock_sample", None)
             if sample is not None and tick_t0 >= next_clock_log:
                 next_clock_log = tick_t0 + clock_log_every
-                round_jsonl.write("clock", {
+                write_round_event("clock", {
                     "state": sample.state.value,
                     "remaining": (None if sample.remaining is None
                                   else round(sample.remaining, 2)),
@@ -972,7 +987,7 @@ def cmd_play(config, args, logger) -> int:
                 })
             if decision is not None and decision.last_source in {"jev", "fallback"}:
                 trace = decision.last_trace.as_dict()
-                round_jsonl.write("jev", trace)
+                write_round_event("jev", trace)
                 logger.info("ROUND JEV %s (%s) reason=%s",
                             trace.get("source"), trace.get("ambiguity"),
                             trace.get("fallback_reason") or (trace.get("jev") or {}).get("choice"))
@@ -980,7 +995,9 @@ def cmd_play(config, args, logger) -> int:
                 try:
                     img = frame_image(agent.frame)
                     if nav._read_signal(img, "nav:round_confirm").passed:
-                        end_shot = log_dir / "capture" / "play_round_end.png"
+                        capture_dir = (log_dir / "capture" / f"play-{run_id}"
+                                       / f"round-{active_round_number}")
+                        end_shot = capture_dir / "play_round_end.png"
                         end_shot.parent.mkdir(parents=True, exist_ok=True)
                         # as_png() encodes from bgr once when the provider
                         # delivered pixels instead of bytes.
@@ -999,33 +1016,32 @@ def cmd_play(config, args, logger) -> int:
                             from core.score_reader import crop_value, read_results_panel
 
                             score = read_results_panel(img)
-                            round_jsonl.write("score_panel", score.as_dict())
+                            write_round_event("score_panel", score.as_dict())
                             served_row = score.rows.get("items_served")
                             shot = crop_value(img, served_row) if served_row else None
                             if shot is not None:
                                 from core.screen_capture import encode_png
 
-                                score_crop = log_dir / "capture" / "play_round_score.png"
+                                score_crop = capture_dir / "play_round_score.png"
                                 score_crop.parent.mkdir(parents=True, exist_ok=True)
                                 score_crop.write_bytes(encode_png(shot))
-                                round_jsonl.write("score_crop_saved",
+                                write_round_event("score_crop_saved",
                                                   {"path": str(score_crop)})
                         except Exception as exc:  # noqa: BLE001
-                            round_jsonl.write("score_panel", {"error": str(exc)})
-                        round_jsonl.write("round_end_saved", {"path": str(end_shot)})
+                            write_round_event("score_panel", {"error": str(exc)})
+                        write_round_event("round_end_saved", {"path": str(end_shot)})
                         agent.stop()
                         break
                 except Exception:  # noqa: BLE001
                     pass
             time.sleep(max(0.0, agent.tick))
         summary = agent.summary()
-        # Reconcile from the same event stream the JSONL already carries, so the
-        # comparison exists in the run's own artifacts rather than in a later
-        # hand-written analysis.
+        # Reconcile from this round's event stream, not the run-wide stream, so
+        # each round summary contains counters for that round only.
         try:
             from core.counter_reconcile import CounterReconciler
 
-            with run_path.open(encoding="utf-8") as fh:
+            with round_path.open(encoding="utf-8") as fh:
                 recon = CounterReconciler()
                 for line in fh:
                     line = line.strip()
@@ -1039,7 +1055,11 @@ def cmd_play(config, args, logger) -> int:
             summary["counters"] = recon.reconcile(game_items_served=None)
         except Exception as exc:  # noqa: BLE001 - reporting must never break a round
             summary["counters"] = {"error": str(exc)}
-        round_jsonl.write("round_summary", summary)
+        summary["round_log_path"] = str(round_path)
+        write_round_event("round_summary", summary)
+        logger.info("ROUND %d LOG %s", active_round_number, round_path)
+        active_round_jsonl.close()
+        active_round_jsonl = None
         return summary
 
     orch = SessionOrchestrator(
@@ -1066,6 +1086,8 @@ def cmd_play(config, args, logger) -> int:
         print("interrupted — emergency stop")
         return 130
     finally:
+        if active_round_jsonl is not None:
+            active_round_jsonl.close()
         round_jsonl.close()
         # Release the journal descriptor too. Every intent was fsync'd on write,
         # so nothing is lost by closing; leaving it open would leak one fd per run.

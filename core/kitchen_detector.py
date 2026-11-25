@@ -439,12 +439,10 @@ class KitchenDetector:
         if pizza_pts:
             ready_sources["pizza"] = pizza_pts
 
-        if "baking" in shelf_states:
-            ov_state, ov_tap, ov_box, ov_eta = (
-                "busy", (805, 385), (670, 520, 220, 185), 0.25
-            )
-            ov_seq: list[tuple[int, int]] = []
-        elif "empty" in shelf_states:
+        # Treat each shelf independently: a baking pizza occupies its own
+        # shelf, but must not hide the other measured-empty shelves from the
+        # planner. The tap sequence below only loads shelves counted as empty.
+        if "empty" in shelf_states:
             empty_shelves = shelf_states.count("empty")
             n_first = min(len(_OVEN_DOUGHS), empty_shelves)
             extra = max(0, empty_shelves - n_first)
@@ -469,6 +467,11 @@ class KitchenDetector:
             ov_box = (635, 345, 255, 360) if uses_toppings else (670, 345, 220, 360)
             ov_eta = 0.25
             ov_state = "idle"
+        elif "baking" in shelf_states:
+            ov_state, ov_tap, ov_box, ov_eta = (
+                "busy", (805, 385), (670, 520, 220, 185), 0.25
+            )
+            ov_seq = []
         else:
             ov_state, ov_tap, ov_box, ov_eta = (
                 "occupied", (805, 385), (670, 520, 220, 185), 0.25

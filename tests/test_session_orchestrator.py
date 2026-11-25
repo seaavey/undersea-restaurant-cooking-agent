@@ -55,6 +55,7 @@ def test_orchestrator_stops_cleanly_when_ticket_balance_is_zero():
         validated_recipe_count=1,
         dry_run=False,
         until_empty=True,
+        allow_ticket_spend=True,
     )
     res = orch.run()
     assert res.status == "no_tickets"
@@ -74,6 +75,7 @@ def test_orchestrator_fails_closed_when_ticket_balance_is_unknown():
         round_runner=lambda: rounds.append("ran") or {},
         validated_recipe_count=1,
         dry_run=False,
+        allow_ticket_spend=True,
     )
     res = orch.run()
     assert res.status == "ticket_unknown"
@@ -94,6 +96,7 @@ def test_orchestrator_blocks_live_play_when_no_validated_recipes():
         validated_recipe_count=0,
         dry_run=False,
         until_empty=True,
+        allow_ticket_spend=True,
     )
     res = orch.run()
     assert res.status == "blocked_no_validated_recipes"
@@ -120,6 +123,31 @@ def test_orchestrator_dry_run_navigates_reads_tickets_and_never_taps_mulai():
     assert res.status == "dry_run"
     assert res.tickets_start == 43
     assert res.rounds_played == 0
+    assert rounds == []
+    assert nav.calls == [False]
+
+
+def test_orchestrator_stops_at_entry_without_ticket_spend_authorisation():
+    nav = ScriptedNavigator(
+        pre_round_results=[NavResult(status="entry_ready", final_state=UNDERSEA_RESTAURANT)]
+    )
+    ticket_reads = []
+    rounds = []
+    orch = SessionOrchestrator(
+        nav,
+        ticket_reader=lambda: ticket_reads.append("read") or TicketReading(
+            43, 0.90, source="hud_balance"
+        ),
+        round_runner=lambda: rounds.append("ran") or {},
+        validated_recipe_count=1,
+        dry_run=False,
+    )
+
+    res = orch.run()
+
+    assert res.status == "entry_ready"
+    assert res.rounds_played == 0
+    assert ticket_reads == []
     assert rounds == []
     assert nav.calls == [False]
 
@@ -153,6 +181,7 @@ def test_orchestrator_until_empty_plays_exact_rounds_until_zero_and_confirms_tag
         validated_recipe_count=1,
         dry_run=False,
         until_empty=True,
+        allow_ticket_spend=True,
     )
     res = orch.run()
     assert res.status == "completed_no_tickets"
@@ -176,6 +205,7 @@ def test_orchestrator_respects_max_rounds_cap_even_with_remaining_tickets():
         dry_run=False,
         max_rounds=1,
         until_empty=False,
+        allow_ticket_spend=True,
     )
     res = orch.run()
     assert res.status == "completed_max_rounds"

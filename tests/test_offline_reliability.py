@@ -84,14 +84,9 @@ def test_advisor_queue_never_exceeds_one_under_hammering():
 
 
 # ------------------------------------------------------------- long session
-def test_long_session_keeps_bounded_state():
+def test_long_session_keeps_bounded_state(tmp_path):
     """5000 ticks of journal + latency recording must not accumulate."""
-    import tempfile
-    from pathlib import Path
-
-    tmp = Path(tempfile.mkdtemp(prefix="longsess-",
-                               dir="/home/seaavey/.hermes/cache/scratch"))
-    journal = ActionJournal(tmp / "j.jsonl")
+    journal = ActionJournal(tmp_path / "j.jsonl")
     recorder = LatencyRecorder(capacity=500)
     try:
         for i in range(5000):
@@ -101,7 +96,7 @@ def test_long_session_keeps_bounded_state():
         assert len(recorder.samples("vision")) == 500, "ring buffer must cap"
         # The journal is append-only by design (it is durable evidence, not a
         # cache), so its size is asserted as "one line per record", not capped.
-        lines = (tmp / "j.jsonl").read_text().count("\n")
+        lines = (tmp_path / "j.jsonl").read_text().count("\n")
         assert lines == 5000 * 2
     finally:
         journal.close()
