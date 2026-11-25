@@ -218,3 +218,56 @@ Also measured and found already bounded, so not "fixed":
   px card jitter, because the 24 px cell grid absorbs it;
 - `Template._resized` — bounded by scales x channels per template;
 - `LatencyRecorder` — ring buffer (100 k adds → 100 samples kept).
+
+### F10 — OpenCV thread fan-out (CONFIRMED, fixed)
+
+OpenCV defaults to one worker per CPU (4 here). A single detection at a time has
+nothing to overlap, so the fan-out only adds cache pressure and competes with
+the ffmpeg decoder on the scrcpy backend. Interleaved over 48 detections of real
+frames:
+
+| cv2 threads | wall p50 | cpu per detect |
+| ----------- | -------- | -------------- |
+| 1           | 46.72 ms | 46.04 ms       |
+| default (4) | 47.34 ms | 51.25 ms       |
+
+1 thread is **1.3 % faster in wall clock and 10.2 % cheaper in CPU** — it lowers
+CPU pressure instead of trading one for the other. Applied via
+`vision.opencv_threads` (default 1, `0` = leave OpenCV alone, clamped to the
+reported CPU count), and detections are asserted identical either way.
+
+### F11 — shared full-frame preprocessing (measured, REJECTED)
+
+`detect()` prepares one grey region per scan. A single full-frame conversion
+could serve all of them, but the regions are cheaper than the whole frame:
+
+| approach                   | cost     |
+| -------------------------- | -------- |
+| per-region (current)       | 0.139 ms |
+| shared full-frame BGR2GRAY | 0.360 ms |
+
+Per-region is 2.6x cheaper because the two live ROIs together cover 11 % of the
+frame. Sharing would be a regression.
+
+### F12 — specialised verification pipeline (measured, REJECTED)
+
+Serve verification calls the full `detector.detect`, but `diff_cards` only
+consumes card items. A verification-only path that detects just the order icons
+measures:
+
+| path        | p50      |
+| ----------- | -------- |
+| full detect | 46.61 ms |
+| verify-only | 42.13 ms |
+
+That is **10 %**, and it is an upper bound: `diff_cards` compares
+`OrderSlot.items`, so the path still needs the card-to-icon assignment
+(customers ROI + `_slot_orders`) on top. Rewriting the most safety-sensitive
+code path in the project for a few ms, while the independent-evidence rule must
+be preserved, is not justified.
+
+### F13 — startup imports (measured, NO ACTION)
+
+`import main` costs **334 ms**, of which `cv2` is 153 ms and `numpy` 116 ms.
+That is the fixed cost of being an OpenCV program, not an avoidable startup
+import; the CLI pays it once per invocation and a round lasts ~120 s.

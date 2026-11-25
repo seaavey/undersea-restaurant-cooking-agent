@@ -49,6 +49,11 @@ vision:
   multiscale: [0.9, 1.0, 1.1]
   max_detections_per_template: 6
   use_grayscale: true
+  # OpenCV thread count. MEASURED (48 detections, interleaved): 1 thread is 1.3%
+  # faster in wall clock and 10.2% cheaper in CPU than OpenCV's default fan-out on
+  # this 2-core/4-thread laptop, because one detection at a time has nothing to
+  # parallelise and only competes with the ffmpeg decoder. 0 keeps the default.
+  opencv_threads: 1
   temporal_window: 3
   temporal_min_hits: 2
   deadline_fill_bgr: [30, 208, 79]

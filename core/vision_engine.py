@@ -142,6 +142,39 @@ class VisionEngine:
         )
         self.threshold = float(self.defaults.get("confidence_threshold", 0.78))
         self.grayscale = bool(self.defaults.get("use_grayscale", True))
+        self._configure_threads()
+
+    def _configure_threads(self) -> None:
+        """Pin OpenCV to the thread count that was measured to be cheapest here.
+
+        One detection at a time on a 2-core/4-thread i5-6200U has nothing to
+        parallelise, so OpenCV's default fan-out only adds contention (and competes
+        with the ffmpeg decoder on the scrcpy backend). Interleaved over 48
+        detections of real frames:
+
+            cv2 threads   wall p50    cpu per detect
+            1             46.72 ms    46.04 ms
+            default (4)   47.34 ms    51.25 ms
+
+        i.e. 1 thread is 1.3 % faster in wall clock and 10.2 % cheaper in CPU. Small
+        but free, and it lowers CPU pressure rather than trading one for the other.
+
+        `vision.opencv_threads: 0` keeps OpenCV's own default; the value is clamped
+        to the reported CPU count so it can never oversubscribe deliberately.
+        """
+        wanted = self.defaults.get("opencv_threads", 1)
+        try:
+            n = int(wanted)
+        except (TypeError, ValueError):
+            n = 1
+        if n <= 0:
+            return
+        try:
+            cpus = max(1, int(cv2.getNumberOfCPUs()))
+        except Exception:  # noqa: BLE001 - a thread hint must never break import
+            return
+        self.opencv_threads = min(n, cpus)
+        cv2.setNumThreads(self.opencv_threads)
 
     # --------------------------------------------------------------- matching
     def _prepare(self, img: np.ndarray) -> np.ndarray:
