@@ -88,7 +88,17 @@ def main() -> int:
     if not frames:
         print("no 1612x720 frames under assets/ or logs/", file=sys.stderr)
         return 1
+    # Coverage, stated honestly: a frame with no order icon proves the scale set
+    # does not *change* anything there, but it is not evidence about detection
+    # quality. Report both so a 208-frame sweep is not read as 208 gameplay frames.
+    ordering_frames = 0
+    for _path, img in frames:
+        hits = engine.detect_any(img, names, region=roi)
+        if hits:
+            ordering_frames += 1
     print(f"frames: {len(frames)} landscape 1612x720  templates: {len(names)}")
+    print(f"        {ordering_frames} of them contain at least one order icon "
+          f"(the rest are entry/lobby/overlay frames)")
 
     def run(img, scales: tuple[float, ...]):
         for name in names:
