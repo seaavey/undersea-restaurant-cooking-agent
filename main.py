@@ -893,6 +893,16 @@ def cmd_play(config, args, logger) -> int:
     nav = build_navigator(config, controller, capture, engine, logger=logger,
                           dry_run=dry_run, visual_advisor=jev_client,
                           ticket_reader=ticket_guard.read_entry_affordable)
+    # Spending a ticket is a separate, explicit authorisation from going live. The flag
+    # is threaded into the navigator here because nothing in cmd_play set it before, so
+    # `play --live` could navigate but never start a round.
+    nav.allow_ticket_spend = bool(getattr(args, "tap_mulai", False)) and not dry_run
+    if nav.allow_ticket_spend:
+        logger.info("ticket spend AUTHORISED: navigator may tap Mulai "
+                    "(max_rounds=%s)", getattr(args, "max_rounds", 1))
+    elif not dry_run:
+        logger.info("ticket spend NOT authorised: navigation only, no Mulai tap "
+                    "(pass --tap-mulai to allow it)")
 
     orch_box: list[SessionOrchestrator] = []
 
@@ -1113,6 +1123,11 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--until-empty", action="store_true", help="play until HUD ticket balance is 0")
     pl.add_argument("--round-seconds", type=float, default=180.0)
     pl.add_argument("--no-jev", action="store_true", help="run deterministic without Jev")
+    # `play` navigates and orchestrates rounds, but nothing in cmd_play set
+    # navigator.allow_ticket_spend, so it could never start a round from the CLI even
+    # with explicit authorisation -- the flag existed only on `navigate`.
+    pl.add_argument("--tap-mulai", action="store_true",
+                    help="ALSO tap Mulai (starts a round; costs a ticket)")
     pl.add_argument("--serial", default=None)
 
     sub.add_parser("calibrate", help="interactive ROI/template calibration")
