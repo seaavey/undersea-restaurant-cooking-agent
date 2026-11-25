@@ -67,6 +67,19 @@ from core.vision_engine import TemplateLibrary, VisionEngine
 PROVIDERS = ("adb_png", "adb_raw", "scrcpy")
 STAGES = ("decode_png", "order_detect", "diff_score", "synthetic_cycle")
 
+# Stage definitions, so a number from this table is not quoted as something it is not:
+#
+#   decode_png       cv2.imdecode of a stored PNG -> BGR array. Offline only; the
+#                    streaming path never decodes PNG (it reads `bgr`).
+#   order_detect     full detector.detect() on one frame.
+#   diff_score       called here with PNG *bytes*, so it includes two imdecode calls.
+#                    The live verifier passes already-decoded arrays via
+#                    frame_image(), which measured 7.26 ms p50 for the same work --
+#                    the ~108 ms this stage reports is mostly PNG decoding, not the
+#                    difference. Do not read it as a per-action live cost.
+#   synthetic_cycle  decode + detect + diff on one frame, i.e. the offline analogue
+#                    of a tick on stored PNGs.
+
 
 def statistics(values: list[float]) -> dict[str, float | None]:
     """Summary used by the offline stage table (kept for API compatibility)."""
