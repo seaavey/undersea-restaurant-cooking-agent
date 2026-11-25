@@ -567,6 +567,47 @@ def cmd_doctor(config, logger) -> int:
     return 0 if ok else 1
 
 
+def cmd_journal(config, args, logger) -> int:
+    """Inspect and reconcile action journals from earlier runs.
+
+    This is the operator half of the durability contract: the journal can prove a
+    gesture may have been sent, but only a human looking at the game can say
+    whether a round actually started. `--reconcile` therefore requires an explicit
+    `--observed` verdict and refuses without one.
+    """
+    from core.journal_recovery import find_action, scan_journals
+
+    journal_dir = log_subdir(config.resolve_path(config.get("logging.dir")), "journal")
+    if args.reconcile:
+        path = find_action(journal_dir, args.reconcile)
+        if path is None:
+            print(f"no unresolved action {args.reconcile!r} in {journal_dir}")
+            return 1
+        if args.observed is None:
+            print("refusing to reconcile without --observed.")
+            print("Look at the game screen first, then say what you see:")
+            print("  --observed round_started   the tap landed and a round is running")
+            print("  --observed no_round        no round started; the ticket was not spent")
+            return 2
+        observed = args.observed == "round_started"
+        result = ActionJournal(path).reconcile(args.reconcile, observed=observed,
+                                               reason=args.reason or "")
+        print(json.dumps(result, indent=2, default=str))
+        return 0 if result.get("resolved") else 1
+
+    verdict = scan_journals(journal_dir)
+    print(json.dumps(verdict.summary(), indent=2, default=str))
+    if args.list and (verdict.blocking or verdict.advisory):
+        print()
+        for entry in verdict.blocking:
+            print(f"BLOCKING  {entry.get('action_id')}  {entry.get('action_type')}  "
+                  f"outcome={entry.get('outcome')}  journal={entry.get('journal')}")
+        for entry in verdict.advisory:
+            print(f"advisory  {entry.get('action_id')}  {entry.get('action_type')}  "
+                  f"outcome={entry.get('outcome')}")
+    return 0 if verdict.ok else 1
+
+
 def cmd_run(config, args, logger) -> int:
     dry_run = bool(config.get("runtime.dry_run", True)) and not args.live
     if not dry_run and not args.yes:
@@ -713,12 +754,30 @@ def cmd_jev_check(config, args, logger) -> int:
 def cmd_play(config, args, logger) -> int:
     """Orchestrate navigation -> ticket check -> round -> Tagihan confirm -> repeat."""
     from core.game_navigator import build_navigator
+    from core.journal_recovery import scan_journals
     from core.screen_capture import decode_png
     from core.session_orchestrator import SessionOrchestrator
 
     dry_run = bool(getattr(args, "dry_run", False)) or (
         bool(config.get("runtime.dry_run", True)) and not bool(args.live)
     )
+
+    # Preflight reconciliation, BEFORE navigating and before any ticket is spent.
+    # A journal is only useful if something reads it: an irreversible gesture that
+    # may already have reached the game must stop a new round from being bought.
+    # Dry runs are allowed through (they spend nothing) but still report.
+    verdict = scan_journals(
+        log_subdir(config.resolve_path(config.get("logging.dir")), "journal"))
+    if not verdict.ok:
+        print(verdict.describe())
+        if not dry_run:
+            print("refusing to start a live session with an unreconciled "
+                  "irreversible gesture from an earlier run")
+            return 3
+        print("(dry run: continuing, nothing will be dispatched)")
+    elif verdict.advisory:
+        print(verdict.describe())
+
     if not dry_run and not args.yes:
         print("LIVE PLAY: this will navigate, check HUD tickets, and play rounds on your phone.")
         if input("type 'yes' to continue: ").strip().lower() != "yes":
@@ -1027,6 +1086,14 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--actions", action="store_true")
     rep.add_argument("--overlay", default=None)
     sub.add_parser("forward", help="launch scrcpy for the connected device")
+    jr = sub.add_parser("journal", help="inspect/reconcile action journals from earlier runs")
+    jr.add_argument("--list", action="store_true",
+                    help="list unresolved actions, not just counts")
+    jr.add_argument("--reconcile", metavar="ACTION_ID", default=None,
+                    help="close one unresolved action with a fresh-observation verdict")
+    jr.add_argument("--observed", choices=["round_started", "no_round"], default=None,
+                    help="what the game screen shows now (required with --reconcile)")
+    jr.add_argument("--reason", default="", help="free-text note recorded with the verdict")
     return ap
 
 
@@ -1052,6 +1119,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_play(config, args, logger)
     if args.cmd == "forward":
         return cmd_forward(config, args, logger)
+    if args.cmd == "journal":
+        return cmd_journal(config, args, logger)
     if args.cmd == "calibrate":
         from tools import calibrate
 
