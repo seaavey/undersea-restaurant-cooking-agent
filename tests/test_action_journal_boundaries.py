@@ -46,14 +46,26 @@ def test_boundary_1_before_intent_leaves_no_trace_and_no_block(journal):
 
 
 # -------------------------------------------------- 2. after intent is persisted
-def test_boundary_2_after_intent_reads_as_not_dispatched(journal):
+def test_boundary_2_irreversible_intent_reads_as_unknown(journal):
+    """Boundary 2 for a ticketed tap: the journal cannot prove nothing was sent.
+
+    The intent precedes the gesture, so "died before the tap" and "the tap went
+    out but its dispatch record was lost" are indistinguishable on disk. An
+    irreversible action must therefore be treated as possibly-sent.
+    """
     journal.note_intent("a1", "TAP_MULAI", point=[1395, 647])
 
     [entry] = journal.unresolved()
-    assert entry["outcome"] == "not_dispatched", (
-        "an intent with no dispatch record means the gesture was never sent, so "
-        "the action is retryable rather than unknown"
-    )
+    assert entry["outcome"] == "dispatch_unknown"
+    assert entry["dispatch_unknown"] is True
+
+
+def test_boundary_2_reversible_intent_reads_as_not_dispatched(journal):
+    """A serve costs nothing to repeat, so the same ambiguity is harmless there."""
+    journal.note_intent("b1", "SERVE_CUSTOMER", point=[800, 400])
+
+    [entry] = journal.unresolved()
+    assert entry["outcome"] == "not_dispatched"
     assert entry["dispatch_unknown"] is False
 
 

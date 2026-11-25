@@ -96,7 +96,6 @@ class ActionJournal:
         if durable:
             # Only the pre-gesture record needs this; see the class docstring.
             os.fsync(fd)
-
     def close(self) -> None:
         """Idempotent: releases the descriptor. Data up to the last write is on
         disk already (every intent was fsync'd, outcomes are ordered after it)."""
@@ -116,36 +115,57 @@ class ActionJournal:
     def note_intent(self, action_id: str, action_type: str, **extra: Any) -> None:
         """Record that a gesture is about to be dispatched. Call BEFORE the tap.
 
-        This is the one durable write: a restart that sees only this record knows
-        the gesture may have been sent and must not repeat it.
+        This is the one durable write that must also survive a power cut: a
+        restart that sees only this record knows the gesture *may* have been sent
+        and must not repeat it.
         """
         self._append({"ts": time.time(), "action_id": action_id,
                       "action_type": action_type, "stage": "intent", **extra}, durable=True)
 
     def note_dispatched(self, action_id: str, action_type: str, ok: bool,
-                        **extra: Any) -> None:
+                        durable: bool | None = None, **extra: Any) -> None:
         """Record that the gesture call returned. Call immediately AFTER it.
 
         ``ok`` describes the *shell invocation*, not the game. A ``True`` here
         means the command did not raise; it is never evidence the game acted.
+
+        Durability
+        ----------
+        For an ``IRREVERSIBLE`` action this record IS fsync'd. It is the record
+        that rules out the `not_dispatched` classification, so losing it in a
+        power cut would let a restart conclude "safe to retry" about a ticketed
+        tap that had already reached Android. The intent alone cannot answer that
+        question — it is written *before* the tap, so it exists in both the
+        "tap went out" and "crash before the tap" worlds.
+
+        For every other action the record stays non-durable: those gestures are
+        free to repeat, so a page-cache loss costs nothing but a re-observation.
+        ``durable`` can be passed explicitly to override either default.
         """
+        if durable is None:
+            durable = action_type in IRREVERSIBLE
         self._append({"ts": time.time(), "action_id": action_id,
                       "action_type": action_type, "stage": "dispatched",
-                      "dispatch_ok": ok, **extra}, durable=False)
+                      "dispatch_ok": ok, **extra}, durable=durable)
 
     def note_dispatch_uncertain(self, action_id: str, action_type: str,
-                                error: str = "", **extra: Any) -> None:
+                                error: str = "", durable: bool | None = None,
+                                **extra: Any) -> None:
         """Record that the gesture call raised: the input's fate is unknown.
 
         This is the boundary a crash-after-tap used to lose. It is deliberately
         distinct from "not dispatched" because the command may have reached the
         device before the exception.
+
+        Like `note_dispatched`, this is fsync'd for an `IRREVERSIBLE` action: the
+        record is the only thing that distinguishes "we tried and don't know"
+        from "we never tried", and those two answers differ by one ticket.
         """
-        # Ordered after an fsync'd intent, so a crash here still leaves evidence
-        # that the gesture was attempted.
+        if durable is None:
+            durable = action_type in IRREVERSIBLE
         self._append({"ts": time.time(), "action_id": action_id,
                       "action_type": action_type, "stage": "dispatch_uncertain",
-                      "error": error, **extra}, durable=False)
+                      "error": error, **extra}, durable=durable)
 
     def note_verified(self, action_id: str, action_type: str, verified: bool,
                       reason: str = "", **extra: Any) -> None:
@@ -267,6 +287,24 @@ def outcome_of(entry: dict[str, Any]) -> str:
 
     Precedence is by strength of evidence: a verdict beats an observation, which
     beats a dispatch attempt, which beats an intent alone.
+
+    Why an intent alone is not always ``not_dispatched``
+    ---------------------------------------------------
+    The intent record is written *before* the gesture is dispatched, so it exists
+    in two different worlds: "crashed before the tap" and "the tap went out and
+    the dispatched record was lost". The journal cannot tell them apart, because
+    the tap leaves no local trace between the two writes.
+
+    For a reversible action that ambiguity is free: repeating the gesture costs
+    one wasted gesture. For an ``IRREVERSIBLE`` action the two worlds differ by a
+    ticket, so an intent-only record must be reported as ``dispatch_unknown`` —
+    "may have landed, never auto-repeat" — and resolved through `reconcile` with a
+    fresh observation. Reporting ``not_dispatched`` there is the bug this
+    classification exists to prevent: it invites a restart to repeat a ticketed
+    tap.
+
+    ``not_dispatched`` therefore remains the honest answer only where repeating
+    the gesture is safe.
     """
     if entry.get("verified") is True:
         return "verified_success"
@@ -277,6 +315,8 @@ def outcome_of(entry: dict[str, Any]) -> str:
     if entry.get("had_dispatch") or entry.get("dispatch_uncertain"):
         return "dispatch_unknown"
     if entry.get("had_intent"):
+        if entry.get("action_type") in IRREVERSIBLE:
+            return "dispatch_unknown"
         return "not_dispatched"
     return "unknown"
 

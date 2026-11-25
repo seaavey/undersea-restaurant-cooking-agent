@@ -29,17 +29,24 @@ def test_an_intent_is_durable_before_the_gesture_is_reported_as_sent(tmp_path):
     assert on_disk[0]["action_type"] == "TAP_MULAI"
 
 
-def test_a_crash_after_intent_before_dispatch_reads_as_not_dispatched(tmp_path):
-    """Boundary 2/3: the gesture provably never left the process."""
+def test_an_irreversible_intent_without_dispatch_reads_as_unknown(tmp_path):
+    """Boundary 2/3: an irreversible tap may or may not have gone out.
+
+    This test used to assert `not_dispatched` on the reasoning that "an intent
+    with no dispatch record means nothing was sent". That reasoning does not hold
+    for TAP_MULAI: the intent is written *before* the gesture, so the journal
+    looks identical whether the process died just before the tap or just after it
+    and before the dispatched record landed. The tap leaves no local trace in
+    between. Since those two worlds differ by a ticket, the safe answer is
+    `dispatch_unknown` — reconcile against a fresh observation, never auto-retry.
+    """
     journal = ActionJournal(tmp_path / "journal.jsonl")
     journal.note_intent("a1", "TAP_MULAI")
 
     unresolved = journal.unresolved()
     assert len(unresolved) == 1
-    assert unresolved[0]["outcome"] == "not_dispatched", (
-        "an intent with no dispatch record means nothing was sent, so the action "
-        "is retryable rather than 'unknown'"
-    )
+    assert unresolved[0]["outcome"] == "dispatch_unknown"
+    assert unresolved[0]["dispatch_unknown"] is True
     assert unresolved[0]["verified"] is None
 
 
