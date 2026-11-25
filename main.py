@@ -953,6 +953,9 @@ def cmd_play(config, args, logger) -> int:
         return 130
     finally:
         round_jsonl.close()
+        # Release the journal descriptor too. Every intent was fsync'd on write,
+        # so nothing is lost by closing; leaving it open would leak one fd per run.
+        journal.close()
 
     report = res.as_dict()
     report["device"] = {"serial": info.serial, "model": info.model}
