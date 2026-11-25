@@ -76,6 +76,59 @@ class StaleFrameError(CaptureError):
     """The only available frame is older than the configured freshness policy."""
 
 
+class ScreenOffError(CaptureError):
+    """The device display is off/locked, so the pixels carry no information.
+
+    Measured on the itel P661N: with the display asleep, `screencap` still succeeds and
+    returns a full-size array, but every pixel is 0 (mean 0.0, max 0, std 0.0) against
+    mean 117 / max 255 / std 66 awake. So a sleeping screen is not a capture error the
+    transport reports — it is a perfectly valid black frame.
+
+    That is the worst shape for a vision-driven bot: nothing raises, detection simply
+    finds nothing, and the scheduler plans against an empty screen. The default
+    `screen_off_timeout` on this device is 60 s with `stay_on_while_plugged_in = 0`, so
+    a round longer than a minute will hit it unless the caller keeps the screen awake.
+
+    Distinguishing this from `StaleFrameError` matters because the remedies differ:
+    staleness means the stream stalled, screen-off means the *device* went to sleep.
+    """
+
+
+#: A frame whose brightest pixel is this dark cannot be a game screen. Measured: a
+#: display-asleep screencap is exactly 0 across all channels, while an awake screen
+#: measured max 255 / std 66. A pure-black *game* frame would also trip this, which is
+#: why the message names the device power state as the thing to check rather than
+#: asserting the cause.
+BLANK_FRAME_MAX_PIXEL = 2
+
+
+def frame_is_blank(bgr) -> bool:
+    """True when a frame carries no visible content at all.
+
+    Cheap by construction: a single `max()` over the array, no conversion or copy. This
+    runs once per captured frame, so it must not cost more than the capture it guards.
+    """
+    if bgr is None or not hasattr(bgr, "max"):
+        return False
+    try:
+        return int(bgr.max()) <= BLANK_FRAME_MAX_PIXEL
+    except (TypeError, ValueError):  # pragma: no cover - exotic array types
+        return False
+
+
+def raise_if_blank(bgr, source: str = "capture") -> None:
+    """Refuse a frame that proves the display is off rather than showing the game."""
+    if frame_is_blank(bgr):
+        raise ScreenOffError(
+            f"{source} returned an all-black frame (max pixel <= "
+            f"{BLANK_FRAME_MAX_PIXEL}); the device display is probably off or locked. "
+            "Measured on the itel P661N: a sleeping display still produces a full-size "
+            "screencap whose pixels are all 0, so nothing errors and detection simply "
+            "finds nothing. Keep the screen awake (raise screen_off_timeout or set "
+            "stay_on_while_plugged_in) before acting."
+        )
+
+
 def decode_png(png: bytes):
     """Decode PNG bytes into a BGR ndarray. Raises if cv2 is unavailable."""
     import cv2
@@ -168,6 +221,10 @@ class AdbCapture:
                 import cv2
 
                 bgr = self.controller.screencap_raw_bgr()
+                # A sleeping display returns a valid all-black screencap rather than an
+                # error (measured: mean 0.0 / max 0 asleep vs 117 / 255 awake), so this
+                # is the only place the failure can be caught before vision sees it.
+                raise_if_blank(bgr, source=f"{self.name} capture")
                 # Compression level 1 measured 0.122 s vs 0.202 s at level 3 for
                 # a 1612x720 frame. The PNG is only for diff_score and the
                 # recorder, so the extra 150 KB per frame buys real speed.
@@ -191,6 +248,11 @@ class AdbCapture:
                               "provider": "adb-raw"},
                         bgr=bgr,
                     )
+            except ScreenOffError:
+                # Must not be swallowed by the generic handler below: a blank frame is a
+                # conclusive finding about the device, not a raw-path hiccup worth
+                # retrying through a slower PNG screencap.
+                raise
             except Exception:
                 pass
         try:
@@ -209,6 +271,13 @@ class AdbCapture:
                                 "frame_age": 0.0,
                                 "frame_age_semantics": "on_demand",
                                 "provider": source})
+        # The PNG path deliberately does NOT decode here to look for a blank frame: this
+        # class exists to hand bytes to a caller that may never want pixels, and
+        # `decode_png` at 1612x720 measured ~49 ms. The screen-off guard therefore only
+        # covers the raw path and the streaming path, which is where the measured
+        # failures occurred. A consumer that decodes should call `raise_if_blank` on the
+        # result; leaving this note is honest about the gap rather than paying 49 ms per
+        # frame to close a path that is not used for gameplay.
         return rec
 
 
@@ -707,6 +776,11 @@ class ScrcpyStreamCapture:
                 pixels = np.frombuffer(bytes(raw), dtype=np.uint8).reshape(
                     decoded_height, decoded_width, 3).copy()
                 self._last_decode_seconds = time.monotonic() - started
+                # Guard before publishing: a blank frame means the display went to
+                # sleep, which on this device stalls the encoder and then returns black.
+                # Raising here records it in `self._error`, so `capture()` raises on the
+                # caller's thread instead of vision silently seeing nothing.
+                raise_if_blank(pixels, source=f"{self.name} stream")
                 # `intent="adopt"`: the copy above is mandatory (`np.frombuffer` is
                 # a view over `bytes(raw)`, so without it every published frame
                 # would alias one buffer), and `pixels` is never read or mutated
