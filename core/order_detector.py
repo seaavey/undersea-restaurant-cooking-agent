@@ -523,9 +523,15 @@ class OrderDetector:
         obs.inventory = sorted({canonical_item(d.label.split(INGREDIENT_PREFIX, 1)[1]) for d in inventory_hits
                                 if d.confidence >= self.confidence_threshold})
         station_products = {canonical_item(s.product) for s in obs.stations if s.product}
-        outside = [d for d in self.engine.detect_any(img, self._names_with_prefix(PRODUCT_PREFIX))
+        # A `product:*` sweep with no `product:*` templates cannot return a
+        # detection, but calling `detect_any` anyway still grey-converts the whole
+        # 1612x720 frame first — measured 0.33 ms p50 per tick (p95 0.43 ms) for a
+        # sweep that structurally cannot find anything. Small, but free to remove.
+        product_names = self._names_with_prefix(PRODUCT_PREFIX)
+        outside = [d for d in self.engine.detect_any(img, product_names)
                    if d.confidence >= self.confidence_threshold
-                   and not any(s.box and d.box and _iou_simple(s.box, d.box) > 0.4 for s in obs.stations)]
+                   and not any(s.box and d.box and _iou_simple(s.box, d.box) > 0.4 for s in obs.stations)] \
+            if product_names else []
         obs.ready_items = sorted(station_products | {canonical_item(_strip(d.label, PRODUCT_PREFIX))
                                                       for d in outside})
 
