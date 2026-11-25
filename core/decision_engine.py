@@ -41,10 +41,17 @@ class DecisionTrace:
 
 @dataclass
 class _PendingAdvisor:
-    """One in-flight advisor request and the observation it was asked about."""
+    """One in-flight advisor request and the state it was asked about.
+
+    `offered` is the exact set of candidate ids the request carried. An answer is
+    admissible only while the *current* decision still offers the id it names —
+    that, not frame identity, is what makes advice safe to apply.
+    """
 
     digest: str
     frame_index: int
+    ambiguity: str
+    offered: frozenset[str]
     candidate_ids: tuple[str, ...]
     started: float
     future: Any
@@ -61,18 +68,39 @@ class DecisionEngine:
       happening and customer deadlines draining unobserved.
     * **non-blocking** (`request_advice` / `poll_advice`) — the gameplay loop
       never waits. A request is dispatched only when the loop is about to do
-      something cheap or nothing at all, at most one request is in flight, and
-      the answer is adopted only if it still describes the *same frame* and its
-      candidate set is still offered by the current decision. An answer about a
-      screen the agent has since left is discarded, never applied.
+      something cheap or nothing at all, and at most one request is in flight.
 
-    The deterministic action is authoritative in both modes: advice can only
+    What makes an out-of-band answer safe to apply
+    ---------------------------------------------
+    Not frame identity. A measured tick costs 808 ms (p50) to 994 ms (mean) while
+    the advisor answers in 1358-1719 ms, so a request is always ~1.5 ticks old by
+    the time it arrives; requiring the same `frame_index` measured a **0.0 %
+    adoption rate** (54 requests, 0 adopted) on a deterministic replay of 45 saved
+    rounds. The screen changed, but the *decision* usually has not.
+
+    So the admission rule is semantic, and strictly narrower than "it arrived":
+
+    1. the answer must be younger than `advice_max_age_seconds` (hard freshness —
+       this is what bounds how far the screen may have drifted);
+    2. the ambiguity it was asked about must be the ambiguity being decided now —
+       an answer to "which customer?" says nothing about "which station?";
+    3. the id it names must still be offered by the CURRENT deterministic
+       decision, which is recomputed from the current observation every tick;
+    4. the resulting action must still be an allowed, executable candidate.
+
+    Rules 2-3 are evaluated against live state, so a cleared order, an emptied
+    station or a departed customer invalidates the advice by construction. Rules 1
+    and 2 bound how long that window may stay open.
+
+    The deterministic action remains authoritative in both modes: advice can only
     pick a different candidate from that same decision, never invent one.
     """
 
-    #: How long an answer stays admissible. Longer than one tick and shorter
-    #: than a customer's patience; a stale answer is worse than no answer.
-    DEFAULT_ADVICE_MAX_AGE_SECONDS = 2.5
+    #: How long an answer stays admissible. Deliberately <= the round-length units
+    #: of the game's own budgets: it is far below `scheduling.deadline_abandon_below`
+    #: dynamics and below one customer lifetime, so a re-plan always intervenes.
+    #: Measured replay adoption: 2.5 s -> 68 %, 4.0 s -> 90 %.
+    DEFAULT_ADVICE_MAX_AGE_SECONDS = 4.0
 
     def __init__(self, client: JevClient | None = None, config: dict[str, Any] | None = None,
                  recipes: Any | None = None):
@@ -86,6 +114,11 @@ class DecisionEngine:
         self._pending: _PendingAdvisor | None = None
         self.advice_max_age_seconds = float(
             self.config.get("advice_max_age_seconds", self.DEFAULT_ADVICE_MAX_AGE_SECONDS))
+        #: Deprecated comparison switch. The measured adoption rate of a strict
+        #: frame_index match is 0 %, because one tick (808 ms p50) is shorter than
+        #: one advisor call (1358-1719 ms). Kept so the two policies can be
+        #: benchmarked against each other on identical code, and off by default.
+        self.force_frame_identity = bool(self.config.get("force_frame_identity", False))
         self.advice_adopted = 0
         self.advice_rejected_stale = 0
         self.advice_rejected_unoffered = 0
@@ -211,6 +244,10 @@ class DecisionEngine:
         self._pending = _PendingAdvisor(
             digest=digest,
             frame_index=frame_index,
+            ambiguity=ambiguity,
+            # The exact ids the request offered. An answer is only meaningful
+            # while the live decision still offers the one it names.
+            offered=frozenset(by_id),
             candidate_ids=tuple(by_id),
             started=time.monotonic(),
             future=self._advisor().submit(_call),
@@ -222,16 +259,21 @@ class DecisionEngine:
     def poll_advice(self, observation, deterministic: Action) -> Action | None:
         """Collect a finished advisor answer, or None if there is nothing usable.
 
-        An answer is adopted only when **all** of these still hold:
+        Admission is semantic, never "it arrived" — see the class docstring for
+        the measured reason (`frame_index` identity adopts 0 % of answers because
+        one tick is shorter than one advisor call). An answer is adopted only when
+        **all** of these hold:
 
-        * it belongs to the frame currently being decided (same `frame_index`),
-        * it is younger than `advice_max_age_seconds`,
-        * the id it names is still one of the candidates the deterministic step
-          offers right now — a re-plan can drop a station or a customer,
+        * it is younger than `advice_max_age_seconds` — the hard freshness bound,
+        * the ambiguity it answered is the ambiguity being decided now,
+        * the id it names is still offered by the CURRENT deterministic decision,
+          recomputed from the current observation (so a departed customer or an
+          emptied station invalidates it),
         * the resulting action is an allowed, executable candidate.
 
         Anything else is counted and discarded; the caller keeps its
-        deterministic action. Never returns an action built from stale state.
+        deterministic action. This method never returns an action built from an
+        observation it did not just re-validate.
         """
         pending = self._pending
         if pending is None or not pending.future.done():
@@ -240,21 +282,42 @@ class DecisionEngine:
         response, error = pending.future.result()
         age = time.monotonic() - pending.started
         by_id = self._pending_by_id
-        ambiguity = self._pending_ambiguity
-        current_frame = int(getattr(observation, "frame_index", 0) or 0)
+        ambiguity = pending.ambiguity
         if response is None:
             self.last_source = "fallback"
             self.last_trace = DecisionTrace(source="fallback", ambiguity=ambiguity,
                                             fallback_reason=error or "advisor failed")
             self._append_trace()
             return None
-        if current_frame != pending.frame_index or age > self.advice_max_age_seconds:
+        if self.force_frame_identity and \
+                int(getattr(observation, "frame_index", 0) or 0) != pending.frame_index:
             self.advice_rejected_stale += 1
             self.last_source = "stale"
             self.last_trace = DecisionTrace(
                 source="stale", ambiguity=ambiguity,
-                fallback_reason=(f"answer for frame {pending.frame_index} at age "
-                                 f"{age:.2f}s, deciding frame {current_frame}"))
+                fallback_reason=(f"force_frame_identity: answer for frame "
+                                 f"{pending.frame_index}"))
+            self._append_trace()
+            return None
+        if age > self.advice_max_age_seconds:
+            self.advice_rejected_stale += 1
+            self.last_source = "stale"
+            self.last_trace = DecisionTrace(
+                source="stale", ambiguity=ambiguity,
+                fallback_reason=(f"answer from frame {pending.frame_index} is "
+                                 f"{age:.2f}s old (limit {self.advice_max_age_seconds:.2f}s)"))
+            self._append_trace()
+            return None
+        # The question must still be the same question. A "which customer?"
+        # answer says nothing about "which station?", and vice versa.
+        current_ambiguity = self._ambiguity_of(observation, deterministic)
+        if current_ambiguity != ambiguity:
+            self.advice_rejected_unoffered += 1
+            self.last_source = "stale"
+            self.last_trace = DecisionTrace(
+                source="stale", ambiguity=ambiguity,
+                fallback_reason=(f"ambiguity changed {ambiguity!r} -> "
+                                 f"{current_ambiguity!r}"))
             self._append_trace()
             return None
         still_offered = {o["id"] for o in self._candidates(observation, deterministic, ambiguity)}

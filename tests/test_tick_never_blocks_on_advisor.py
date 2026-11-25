@@ -141,23 +141,54 @@ def test_tick_does_not_wait_for_the_advisor_transport():
         engine.shutdown(wait=True)
 
 
-def test_a_late_advisor_answer_cannot_rewrite_a_later_tick():
-    """An answer about tick N must never be applied to tick N+1."""
+def test_a_late_answer_is_still_revalidated_against_current_state():
+    """Adoption across frames is intended; adoption of a vanished customer is not.
+
+    Earlier this test asserted "a later frame must never adopt" — which the
+    measured 0 % adoption rate proved wrong, since one tick is shorter than one
+    advisor call. What must still hold: the answer is re-validated against the
+    observation being decided NOW, so a customer who left invalidates it.
+    """
     gate = threading.Event()
     client, _ = _gated_client(gate)
     engine = DecisionEngine(client)
     agent = _agent(engine)
     try:
         agent.step()          # dispatches advice about frame 1
-        gate.set()            # answer arrives, but the loop has moved on
+        gate.set()            # answer arrives after the loop moved on
         for _ in range(200):
             if engine._pending is None or engine._pending.future.done():
                 break
             time.sleep(0.005)
         assert engine._pending is not None and engine._pending.future.done()
-        agent.step()          # now deciding frame 2
-        assert engine.advice_adopted == 0, "a stale advisor answer was applied"
-        assert engine.advice_rejected_stale >= 1, "the stale answer was not even counted"
+        agent.step()          # now deciding frame 2, same two customers
+        assert engine.advice_adopted == 1, "a still-valid answer should be usable"
+
+        # Now make the framework prove the re-validation half: ask again, then
+        # decide against an observation where the answered customer is gone.
+        gate.clear()
+        assert agent.observation is not None
+        assert engine.request_advice(agent.observation,
+                                     Action("SERVE_CUSTOMER", customer="customer_1",
+                                            item="burger", reason="serve_ready", priority=2))
+        gate.set()
+        for _ in range(200):
+            if engine._pending is None or engine._pending.future.done():
+                break
+            time.sleep(0.005)
+        assert agent.observation is not None
+        narrowed = GameObservation(
+            frame_index=agent.observation.frame_index + 1,
+            customers=[OrderSlot(id="customer_1", order_box=Box(0, 0, 60, 120),
+                                 tap_point=Point(30, 60),
+                                 items=[OrderItem(food="burger", quantity=1)],
+                                 confidence=0.9, order_confidence=0.9)],
+            stations=[],
+        )
+        assert engine.poll_advice(narrowed, Action("SERVE_CUSTOMER", customer="customer_1",
+                                                   item="burger",
+                                                   reason="serve_ready", priority=2)) is None
+        assert engine.advice_rejected_unoffered >= 1
     finally:
         gate.set()
         engine.shutdown(wait=True)

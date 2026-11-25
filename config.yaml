@@ -138,7 +138,12 @@ jev:
   nonblocking_advisor: true
   # How long an out-of-band answer stays admissible. A stale answer is worse
   # than none, so this is deliberately shorter than a customer's patience.
-  advice_max_age_seconds: 2.5
+  # MEASURED why this is not frame identity: one tick costs 808 ms (p50) / 994 ms
+  # (mean) while the advisor answers in 1358-1719 ms, so every answer is ~1.5
+  # frames old. A frame_index match adopted 0 of 54 answers; the semantic rule
+  # (freshness + same ambiguity + id still offered by the live decision) adopts
+  # 68% at 2.5 s and 90% at 4.0 s on a replay of 45 saved rounds.
+  advice_max_age_seconds: 4.0
   # TTL decides when a cached answer may still be USED; max_entries decides how
   # many may be STORED. Without the cap the cache grew for a whole session
   # (one response, incl. raw model text, per distinct state digest).

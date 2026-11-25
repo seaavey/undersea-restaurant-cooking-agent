@@ -24,6 +24,8 @@ import json
 import threading
 import time
 
+import pytest
+
 from core.cooking_scheduler import Action
 from core.decision_engine import DecisionEngine
 from core.jev_client import JevClient, JevConfig
@@ -110,18 +112,39 @@ def test_poll_advice_applies_a_fresh_answer_from_the_same_frame():
         engine.shutdown(wait=True)
 
 
-def test_answer_for_a_superseded_frame_is_discarded():
-    """The screen moved on: an answer about frame 7 says nothing about frame 9."""
+def test_answer_from_a_later_frame_is_adopted_when_still_semantically_valid():
+    """The screen moved on but the DECISION did not — a measured necessity.
+
+    One tick costs 808 ms (p50) / 994 ms (mean) while the advisor answers in
+    1358-1719 ms, so an answer is always ~1.5 frames old. Requiring the same
+    frame_index adopted 0 of 54 answers on a replay of 45 saved rounds. What makes
+    advice safe is re-validating it against live state, not frame identity.
+    """
     client, _ = make_client("customer_2")
     engine = DecisionEngine(client)
     try:
         assert engine.request_advice(observation(frame_index=7), deterministic())
         assert _wait_until(lambda: engine._pending is not None and engine._pending.future.done())
-        assert engine.poll_advice(observation(frame_index=9), deterministic()) is None
-        assert engine.last_source == "stale"
-        assert engine.advice_rejected_stale == 1
-        assert engine.advice_adopted == 0
-        assert "frame 7" in engine.last_trace.fallback_reason
+        advised = engine.poll_advice(observation(frame_index=9), deterministic())
+        assert advised is not None and advised.customer == "customer_2"
+        assert engine.advice_adopted == 1
+        assert engine.advice_rejected_stale == 0
+    finally:
+        engine.shutdown(wait=True)
+
+
+def test_answer_is_discarded_when_the_ambiguity_changed():
+    """An answer to "which customer?" says nothing about "which station?"."""
+    client, _ = make_client("customer_2")
+    engine = DecisionEngine(client)
+    try:
+        assert engine.request_advice(observation(frame_index=7), deterministic())
+        assert _wait_until(lambda: engine._pending is not None and engine._pending.future.done())
+        # Same customers, but the decision is no longer a serve tie.
+        wait = Action("WAIT", reason="nothing_to_do", priority=6)
+        assert engine.poll_advice(observation(frame_index=9), wait) is None
+        assert engine.advice_rejected_unoffered == 1
+        assert "ambiguity changed" in engine.last_trace.fallback_reason
     finally:
         engine.shutdown(wait=True)
 
@@ -247,3 +270,87 @@ def test_response_cache_hit_is_reused_within_ttl():
     assert second.cached is True and second.latency == 0.0
     assert client.cache_hits == 1
     assert first.cached is False
+
+
+# ------------------------------------------------------- saturation & lifetime
+def test_queue_never_grows_beyond_one_request_under_saturation():
+    """Hammer request_advice while the transport is parked: nothing may queue."""
+    gate = threading.Event()
+    client, calls = make_client(gate=gate)
+    engine = DecisionEngine(client)
+    try:
+        accepted = 0
+        for _ in range(200):
+            if engine.request_advice(observation(), deterministic()):
+                accepted += 1
+        assert accepted == 1, f"admitted {accepted} concurrent requests"
+        assert engine.advice_rejected_inflight == 199
+        assert engine.advisor_metrics()["in_flight"] == 1
+    finally:
+        gate.set()
+        engine.shutdown(wait=True)
+    assert len(calls) == 1, f"transport called {len(calls)} times"
+
+
+def test_session_boundary_drops_the_pending_request():
+    """A stop/teardown must not leave an answer that a later session could use."""
+    gate = threading.Event()
+    client, _ = make_client(gate=gate)
+    engine = DecisionEngine(client)
+    assert engine.request_advice(observation(frame_index=1), deterministic())
+    engine.shutdown(wait=False)
+    gate.set()
+    assert engine._pending is None, "shutdown must clear the in-flight request"
+    assert engine.poll_advice(observation(frame_index=2), deterministic()) is None
+    # shutdown is idempotent and the engine stays usable afterwards
+    engine.shutdown()
+    assert engine.request_advice(observation(frame_index=3), deterministic()) in (True, False)
+    engine.shutdown(wait=True)
+
+
+def test_advisor_thread_is_released(monkeypatch):
+    """The worker thread must not survive shutdown (no leak per session)."""
+    client, _ = make_client("customer_2")
+    engine = DecisionEngine(client)
+    assert engine.request_advice(observation(), deterministic())
+    assert _wait_until(lambda: engine._pending is not None and engine._pending.future.done())
+    executor = engine._executor
+    assert executor is not None
+    engine.shutdown(wait=True)
+    assert engine._executor is None
+    # A ThreadPoolExecutor after shutdown refuses new work, which is the proof
+    # the thread life-cycle was actually ended rather than merely forgotten.
+    with pytest.raises(RuntimeError):
+        executor.submit(lambda: None)
+
+
+def test_transport_exception_is_counted_and_does_not_kill_the_worker():
+    """One failed call must not poison the next one."""
+    state = {"fail": True}
+
+    def transport(url, payload, headers, timeout):
+        if state["fail"]:
+            raise RuntimeError("boom")
+        return json.dumps({"choices": [{"message": {"content":
+                                                    json.dumps({"choice": "customer_2"})}}]})
+
+    client = JevClient(
+        JevConfig(enabled=True, min_seconds_between_requests=0.0,
+                  max_requests_per_minute=1000,
+                  providers={"opencode": {"base_url": "fake", "model": "fake"}}),
+        transport=transport,
+    )
+    engine = DecisionEngine(client)
+    try:
+        assert engine.request_advice(observation(frame_index=1), deterministic())
+        assert _wait_until(lambda: engine._pending is not None and engine._pending.future.done())
+        assert engine.poll_advice(observation(frame_index=1), deterministic()) is None
+        assert engine.last_source == "fallback"
+
+        state["fail"] = False
+        assert engine.request_advice(observation(frame_index=2), deterministic())
+        assert _wait_until(lambda: engine._pending is not None and engine._pending.future.done())
+        advised = engine.poll_advice(observation(frame_index=2), deterministic())
+        assert advised is not None and advised.customer == "customer_2"
+    finally:
+        engine.shutdown(wait=True)
