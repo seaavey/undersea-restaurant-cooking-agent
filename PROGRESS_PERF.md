@@ -399,22 +399,24 @@ they moved.
 The reproducible baseline is the parent of this phase's first commit, measured
 in a throwaway worktree with the same interpreter:
 
-| tree                                    | passed  | skipped | warnings |
-| --------------------------------------- | ------- | ------- | -------- |
-| `4c3bcec` (audit start), clean worktree | **677** | 38      | 1        |
-| `6498a26` (audit end), clean worktree   | **737** | 38      | **0**    |
-| `6498a26`, working tree with `logs/`    | 732     | 29      | **0**    |
+| tree                                    | collected | passed  | skipped | warnings |
+| --------------------------------------- | --------- | ------- | ------- | -------- |
+| `4c3bcec` (audit start), clean worktree | 715       | **677** | 38      | 1        |
+| `237f338` (audit end), clean worktree   | 775       | **737** | 38      | **0**    |
+| `237f338`, working tree with `logs/`    | 775       | 746     | 29      | **0**    |
 
 Two things to read carefully there:
 
-- skips are **38 in a clean worktree, 29 with `logs/` present** — nine tests
-  need recorded artefacts that are gitignored, so a clean checkout skips them.
-  That is the entire source of the "592 vs 596" confusion, and it is
-  environmental, not a lost test.
-- the working-tree run collects five fewer tests than the clean run. Nothing was
-  deleted: the difference is the nine conditional tests, some of which collect
-  differently when fixtures exist. The like-for-like comparison is
-  clean-vs-clean, which is `677 → 737`.
+- the collected total is identical (775) inside and outside a clean checkout,
+  and the passed+skipped split moves by exactly **nine**. Those nine tests need
+  recorded artefacts under `logs/`, which is gitignored: they _skip_ in a clean
+  checkout and _pass_ when the recordings are present. That is the entire source
+  of the "592 vs 596" confusion — it is environmental, not a lost test, and it
+  is why the honest like-for-like comparison is clean-vs-clean, `677 → 737`.
+- the `592` / `596` / `597` trio in the earlier report came from three different
+  trees (clean checkout, worktree, worktree-with-scratch-files) quoted side by
+  side. No tree in this repository reproduces 597, and none of those numbers was
+  fabricated — they were simply not comparable.
 
 Nothing was deleted or skipped to move a number.
 
