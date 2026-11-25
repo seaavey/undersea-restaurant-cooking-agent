@@ -1050,6 +1050,7 @@ def cmd_play(config, args, logger) -> int:
         dry_run=dry_run,
         max_rounds=int(getattr(args, "max_rounds", 1) or 1),
         until_empty=bool(getattr(args, "until_empty", False)),
+        allow_ticket_spend=bool(getattr(args, "tap_mulai", False)),
         jev_enabled=use_jev,
         jev_provider=jev_cfg.provider if use_jev else "",
         logger=logger,
@@ -1076,7 +1077,8 @@ def cmd_play(config, args, logger) -> int:
         json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(json.dumps(report, indent=2, default=str))
     logger.info("play: status=%s rounds=%d", res.status, res.rounds_played)
-    return 0 if res.status in {"dry_run", "completed_no_tickets", "completed_max_rounds", "no_tickets"} else 1
+    return 0 if res.status in {"dry_run", "entry_ready", "completed_no_tickets",
+                               "completed_max_rounds", "no_tickets"} else 1
 
 
 def cmd_forward(config, args, logger) -> int:
@@ -1165,8 +1167,35 @@ def main(argv: list[str] | None = None) -> int:
     logger, log_path = setup_logging(config)
     logger.info("config=%s log=%s", config.path or "(defaults)", log_path)
 
-    if args.cmd in (None, "run"):
-        return cmd_run(config, args if args.cmd else build_parser().parse_args(["run"]), logger)
+    if args.cmd is None:
+        try:
+            rounds_text = input("Mau main berapa round? ").strip()
+            rounds = int(rounds_text)
+            if rounds < 1:
+                raise ValueError
+        except (ValueError, EOFError):
+            print("Jumlah round harus bilangan bulat positif; dibatalkan.")
+            return 1
+
+        try:
+            confirm = input(
+                f"Mulai live play untuk maksimal {rounds} round? [y/N] "
+            ).strip().lower()
+        except EOFError:
+            print("Dibatalkan; tidak ada aksi dikirim ke HP.")
+            return 0
+        if confirm not in {"y", "yes"}:
+            print("Dibatalkan; tidak ada aksi dikirim ke HP.")
+            return 0
+
+        play_args = build_parser().parse_args(["play"])
+        play_args.live = True
+        play_args.yes = True  # The interactive Yes above is the live-mode confirmation.
+        play_args.tap_mulai = True  # Ticket spend is authorized for the selected rounds.
+        play_args.max_rounds = rounds
+        return cmd_play(config, play_args, logger)
+    if args.cmd == "run":
+        return cmd_run(config, args, logger)
     if args.cmd == "doctor":
         return cmd_doctor(config, logger)
     if args.cmd == "navigate":

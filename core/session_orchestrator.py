@@ -72,6 +72,7 @@ class SessionOrchestrator:
         max_rounds: int = 1,
         until_empty: bool = False,
         allow_unvalidated_rounds: bool = False,
+        allow_ticket_spend: bool = False,
         jev_enabled: bool = False,
         jev_provider: str = "",
         logger=None,
@@ -84,6 +85,7 @@ class SessionOrchestrator:
         self.max_rounds = max(1, int(max_rounds))
         self.until_empty = bool(until_empty)
         self.allow_unvalidated_rounds = bool(allow_unvalidated_rounds)
+        self.allow_ticket_spend = bool(allow_ticket_spend)
         self.jev_enabled = bool(jev_enabled)
         self.jev_provider = str(jev_provider)
         self.log = _as_log_fn(logger)
@@ -161,6 +163,12 @@ class SessionOrchestrator:
             if nav_res.status != "entry_ready":
                 result.status = nav_res.status
                 result.detail = nav_res.detail
+                return result
+
+            if not self.allow_ticket_spend:
+                result.status = "entry_ready"
+                result.detail = (nav_res.detail + "; stopped before Mulai because ticket spend "
+                                 "was not authorised (pass --tap-mulai to allow it)")
                 return result
 
             reading = self._read_tickets_safe()
