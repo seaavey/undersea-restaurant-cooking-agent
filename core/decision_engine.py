@@ -19,7 +19,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .cooking_scheduler import Action, station_family
-from .jev_client import ALLOWED_ACTIONS, JevClient, JevConfig, JevError, build_question, state_for_jev
+from .jev_client import (ALLOWED_ACTIONS, JevClient, JevConfig, JevError, JevResponse,
+                         build_question, state_for_jev)
 
 
 @dataclass
@@ -158,6 +159,14 @@ class DecisionEngine:
             self.last_source = "fallback"
             self.last_trace.source = "fallback"
             self.last_trace.fallback_reason = str(exc)
+            self.traces.append(self.last_trace.as_dict())
+            return deterministic
+        if self._below_confidence_floor(resp):
+            self.last_source = "fallback"
+            self.last_trace.source = "fallback"
+            self.last_trace.fallback_reason = (
+                f"confidence {resp.confidence!r} below floor "
+                f"{getattr(self.client.config, 'confidence_floor', 0.0)}")
             self.traces.append(self.last_trace.as_dict())
             return deterministic
         chosen = by_id.get(resp.choice)
@@ -311,6 +320,15 @@ class DecisionEngine:
                                             fallback_reason=error or "advisor failed")
             self._append_trace()
             return None
+        if self._below_confidence_floor(response):
+            self.advice_rejected_unoffered += 1
+            self.last_source = "fallback"
+            self.last_trace = DecisionTrace(
+                source="fallback", ambiguity=ambiguity,
+                fallback_reason=(f"confidence {response.confidence!r} below floor "
+                                 f"{getattr(getattr(self.client, 'config', None), 'confidence_floor', 0.0)}"))
+            self._append_trace()
+            return None
         if self.force_frame_identity and \
                 int(getattr(observation, "frame_index", 0) or 0) != pending.frame_index:
             self.advice_rejected_stale += 1
@@ -396,6 +414,31 @@ class DecisionEngine:
             "cache_hits": int(getattr(self.client, "cache_hits", 0)),
             "cache_evictions": int(getattr(self.client, "cache_evictions", 0)),
         }
+
+    def _below_confidence_floor(self, response: JevResponse) -> bool:
+        """True when the answer is too uncertain to override the scheduler.
+
+        `confidence_floor` was parsed into `JevConfig` and never read anywhere, so an
+        answer the model itself rated **0.0245** confident could replace the
+        deterministic choice. Measured on the saved rounds: one of the four real
+        overrides carried exactly that confidence and nothing rejected it. A model
+        saying "I am 2 % sure" is not evidence stronger than the scheduler's own
+        reasoning.
+
+        A response that reports **no** confidence is not rejected here. The absence
+        of a confidence is not evidence of a low one, and the existing contract treats
+        a missing field as legitimate (the choice is still validated against live
+        state and the candidate set). Rejecting it would change behaviour that seven
+        tests encode without any measurement justifying the change. This is a known
+        gap, not an oversight: a provider that silently stops reporting confidence
+        would bypass the floor, and that is recorded in the report rather than
+        guessed at.
+        """
+        client = self.client
+        floor = float(getattr(getattr(client, "config", None), "confidence_floor", 0.0) or 0.0)
+        if floor <= 0.0 or response.confidence is None:
+            return False
+        return float(response.confidence) < floor
 
     def shutdown(self, wait: bool = False) -> None:
         """Idempotent: safe to call from a stop path, a test, or twice."""
