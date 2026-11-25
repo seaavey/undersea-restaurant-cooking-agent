@@ -179,3 +179,34 @@ def test_summary_is_json_serialisable(tmp_path):
     write_intent(tmp_path / "action_journal-k.jsonl")
     verdict = scan_journals(tmp_path)
     json.dumps(verdict.summary())          # must not raise
+
+
+# ------------------------------------------- reconciliation must cite evidence
+def test_an_irreversible_action_needs_a_reason_not_just_a_tick(tmp_path):
+    """A bare boolean is an unchecked assertion for a ticketed gesture."""
+    path = write_intent(tmp_path / "action_journal-l.jsonl")
+    result = reconcile_action(path, "mulai#1", observed=True, reason="")
+    assert result["resolved"] is False
+    assert "--reason" in result["reason"]
+    assert scan_journals(tmp_path).ok is False, "it must still block afterwards"
+
+
+def test_whitespace_is_not_a_reason(tmp_path):
+    path = write_intent(tmp_path / "action_journal-m.jsonl")
+    result = reconcile_action(path, "mulai#1", observed=True, reason="   \n\t ")
+    assert result["resolved"] is False
+
+
+def test_a_reason_naming_the_evidence_closes_it(tmp_path):
+    path = write_intent(tmp_path / "action_journal-n.jsonl")
+    result = reconcile_action(path, "mulai#1", observed=True,
+                              reason="lobby visible, no round clock, tickets unchanged")
+    assert result["resolved"] is True
+    assert scan_journals(tmp_path).ok is True
+
+
+def test_a_reversible_action_may_be_closed_without_a_reason(tmp_path):
+    """Repeating a serve costs one gesture, so the bar stays lower."""
+    path = write_intent(tmp_path / "action_journal-o.jsonl", "serve#1", "SERVE_CUSTOMER")
+    result = reconcile_action(path, "serve#1", observed=True, reason="")
+    assert result["resolved"] is True

@@ -616,6 +616,12 @@ def cmd_run(config, args, logger) -> int:
         if input("type 'yes' to continue: ").strip().lower() != "yes":
             print("aborted")
             return 1
+    # Same gate as `play`: this command constructs an ActionExecutor and can send
+    # taps, so an unreconciled irreversible gesture from an earlier run must stop it
+    # before anything is dispatched. It used to run without this check.
+    blocked = _journal_gate(config, dry_run)
+    if blocked is not None:
+        return blocked
     if dry_run and args.live:
         config = config.with_overrides({"runtime": {"dry_run": False}})
     elif dry_run:
@@ -751,21 +757,21 @@ def cmd_jev_check(config, args, logger) -> int:
     return 0 if all_keys else 1
 
 
-def cmd_play(config, args, logger) -> int:
-    """Orchestrate navigation -> ticket check -> round -> Tagihan confirm -> repeat."""
-    from core.game_navigator import build_navigator
+def _journal_gate(config, dry_run: bool) -> int | None:
+    """Reconcile earlier journals before any command that can dispatch a gesture.
+
+    Returns `None` when the caller may proceed, or an exit code when it must not.
+    Exit 3 means "an irreversible gesture from an earlier run may already have
+    reached the game, and nobody has looked since".
+
+    Every command that constructs an `ActionExecutor` must call this. It was first
+    wired into `cmd_play` only, which left `cmd_run --live` able to send taps with
+    an unreconciled `TAP_MULAI` on disk — the exact failure the journal exists to
+    prevent. Centralising it here means a future entry point gets the gate by
+    construction rather than by remembering.
+    """
     from core.journal_recovery import scan_journals
-    from core.screen_capture import decode_png
-    from core.session_orchestrator import SessionOrchestrator
 
-    dry_run = bool(getattr(args, "dry_run", False)) or (
-        bool(config.get("runtime.dry_run", True)) and not bool(args.live)
-    )
-
-    # Preflight reconciliation, BEFORE navigating and before any ticket is spent.
-    # A journal is only useful if something reads it: an irreversible gesture that
-    # may already have reached the game must stop a new round from being bought.
-    # Dry runs are allowed through (they spend nothing) but still report.
     verdict = scan_journals(
         log_subdir(config.resolve_path(config.get("logging.dir")), "journal"))
     if not verdict.ok:
@@ -777,6 +783,23 @@ def cmd_play(config, args, logger) -> int:
         print("(dry run: continuing, nothing will be dispatched)")
     elif verdict.advisory:
         print(verdict.describe())
+    return None
+
+
+def cmd_play(config, args, logger) -> int:
+    """Orchestrate navigation -> ticket check -> round -> Tagihan confirm -> repeat."""
+    from core.game_navigator import build_navigator
+    from core.screen_capture import decode_png
+    from core.session_orchestrator import SessionOrchestrator
+
+    dry_run = bool(getattr(args, "dry_run", False)) or (
+        bool(config.get("runtime.dry_run", True)) and not bool(args.live)
+    )
+
+    # Preflight reconciliation, BEFORE navigating and before any ticket is spent.
+    blocked = _journal_gate(config, dry_run)
+    if blocked is not None:
+        return blocked
 
     if not dry_run and not args.yes:
         print("LIVE PLAY: this will navigate, check HUD tickets, and play rounds on your phone.")

@@ -256,6 +256,14 @@ class ActionJournal:
         ``require_fresh_observation`` is set and the caller cannot show one, so
         an operator cannot mark a ticketed tap "fine" without looking at the
         game. Returns the closed entry.
+
+        For an ``IRREVERSIBLE`` action a bare boolean is not enough: "I looked and
+        it's fine" leaves no record of *what was seen*, so the claim cannot be
+        audited later and a rushed operator can clear a pending round by clicking
+        through. Those actions therefore require a non-empty ``reason`` naming the
+        evidence (e.g. "round clock running, 1:42 left" or "lobby, no round").
+        Reversible actions keep the lighter requirement, because repeating one
+        costs nothing.
         """
         entry = next((e for e in self.unresolved() if e.get("action_id") == action_id), None)
         if entry is None:
@@ -264,6 +272,12 @@ class ActionJournal:
         if require_fresh_observation and not observed:
             return {"action_id": action_id, "resolved": False,
                     "reason": "a fresh game observation is required to reconcile",
+                    "outcome": entry.get("outcome")}
+        irreversible = entry.get("action_type") in IRREVERSIBLE
+        if irreversible and not str(reason).strip():
+            return {"action_id": action_id, "resolved": False,
+                    "reason": ("reconciling an irreversible action requires --reason "
+                               "describing what you actually saw on screen"),
                     "outcome": entry.get("outcome")}
         self.note_verified(action_id, entry.get("action_type", ""), verified=bool(observed),
                            reason=reason, reconciled=True)
