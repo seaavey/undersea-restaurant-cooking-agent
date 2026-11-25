@@ -12,6 +12,7 @@ answer) we silently keep the deterministic action and mark the source as
 
 from __future__ import annotations
 
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -120,14 +121,16 @@ class DecisionEngine:
         #: benchmarked against each other on identical code, and off by default.
         self.force_frame_identity = bool(self.config.get("force_frame_identity", False))
         self.advice_adopted = 0
+        #: Answers that merely agreed with the scheduler. Adopted, but not
+        #: evidence of usefulness — only a *different* pick can improve.
+        self.advice_agreed = 0
         self.advice_rejected_stale = 0
         self.advice_rejected_unoffered = 0
         self.advice_rejected_inflight = 0
         self._executor: ThreadPoolExecutor | None = None
-        #: Candidate map and ambiguity of the in-flight request, kept alongside it
-        #: so a late answer can be judged against the candidates that produced it.
-        self._pending_by_id: dict[str, dict[str, Any]] = {}
-        self._pending_ambiguity = ""
+        #: Guards the admit-claim (read `_pending` -> submit -> assign), so two
+        #: callers cannot both start a request and break the one-in-flight bound.
+        self._pending_lock = threading.Lock()
 
     # ------------------------------------------------------------- blocking
     def arbitrate(self, observation, deterministic: Action,
@@ -211,11 +214,23 @@ class DecisionEngine:
         """
         if not self.advisor_available():
             return False
-        if self._pending is not None:
-            if not self._pending.future.done():
-                self.advice_rejected_inflight += 1
-                return False
-            self._pending = None
+        # The admit-claim must be atomic: `_pending is None` -> submit -> assign is
+        # a three-step read-modify-write, and the state machine may call this from
+        # a signal handler context as well as the loop. Without the lock two
+        # callers both observe `_pending is None` and both submit, which breaks the
+        # single-in-flight bound that caps network cost and queued answers.
+        with self._pending_lock:
+            if self._pending is not None:
+                if not self._pending.future.done():
+                    self.advice_rejected_inflight += 1
+                    return False
+                self._pending = None
+            admitted = self._submit_advice(observation, deterministic, session_remaining)
+        return admitted
+
+    def _submit_advice(self, observation, deterministic: Action,
+                       session_remaining: float | None) -> bool:
+        """Build and submit one request. Caller already holds `_pending_lock`."""
         ambiguity = self._ambiguity_of(observation, deterministic)
         if ambiguity is None:
             return False
@@ -252,8 +267,6 @@ class DecisionEngine:
             started=time.monotonic(),
             future=self._advisor().submit(_call),
         )
-        self._pending_by_id = by_id
-        self._pending_ambiguity = ambiguity
         return True
 
     def poll_advice(self, observation, deterministic: Action) -> Action | None:
@@ -271,17 +284,26 @@ class DecisionEngine:
           emptied station invalidates it),
         * the resulting action is an allowed, executable candidate.
 
+        The action that is returned is rebuilt from the **current** observation,
+        never taken from the payload the request carried. The stored candidate map
+        is stale by construction (the answer is always older than one tick), and a
+        stale `Action` is a stale coordinate, a stale customer and a stale dish —
+        the id matched only says *which slot* was chosen, not that the slot still
+        holds what it held when the question was asked.
+
         Anything else is counted and discarded; the caller keeps its
         deterministic action. This method never returns an action built from an
         observation it did not just re-validate.
         """
-        pending = self._pending
-        if pending is None or not pending.future.done():
-            return None
-        self._pending = None
+        with self._pending_lock:
+            pending = self._pending
+            if pending is None or not pending.future.done():
+                return None
+            # Claimed under the lock: a concurrent request_advice must not see a
+            # half-collected pending entry.
+            self._pending = None
         response, error = pending.future.result()
         age = time.monotonic() - pending.started
-        by_id = self._pending_by_id
         ambiguity = pending.ambiguity
         if response is None:
             self.last_source = "fallback"
@@ -320,8 +342,13 @@ class DecisionEngine:
                                  f"{current_ambiguity!r}"))
             self._append_trace()
             return None
-        still_offered = {o["id"] for o in self._candidates(observation, deterministic, ambiguity)}
-        if response.choice not in still_offered or response.choice not in by_id:
+        # Rebuild the candidate set from the observation in hand. This is the
+        # semantic revalidation: the id must still be offered by a decision made
+        # from *live* state, and the Action comes from that live candidate — not
+        # from the payload stored when the request was sent.
+        live = {cand["id"]: cand for cand in
+                self._candidates(observation, deterministic, ambiguity)}
+        if response.choice not in live:
             self.advice_rejected_unoffered += 1
             self.last_source = "stale"
             self.last_trace = DecisionTrace(
@@ -329,7 +356,7 @@ class DecisionEngine:
                 fallback_reason=f"choice {response.choice!r} no longer offered")
             self._append_trace()
             return None
-        chosen = dict(by_id[response.choice])
+        chosen = dict(live[response.choice])
         action = self._action_from_candidate(chosen)
         if action is None:
             self.advice_rejected_unoffered += 1
@@ -338,6 +365,13 @@ class DecisionEngine:
                                             fallback_reason="candidate not executable")
             self._append_trace()
             return None
+        # The advice only earns adoption if it changes something: choosing the
+        # candidate the scheduler already picked is agreement, not improvement.
+        # Compared on decision identity, not on the dataclass: the two objects
+        # legitimately differ in `reason` and `confidence`, which are provenance.
+        if (action.type, action.target_id, action.item) == \
+                (deterministic.type, deterministic.target_id, deterministic.item):
+            self.advice_agreed += 1
         self.advice_adopted += 1
         self.last_source = "jev"
         self.last_trace = DecisionTrace(source="jev", ambiguity=ambiguity,
@@ -353,6 +387,7 @@ class DecisionEngine:
     def advisor_metrics(self) -> dict[str, Any]:
         return {
             "adopted": self.advice_adopted,
+            "agreed_with_scheduler": self.advice_agreed,
             "rejected_stale": self.advice_rejected_stale,
             "rejected_unoffered": self.advice_rejected_unoffered,
             "rejected_inflight": self.advice_rejected_inflight,
@@ -364,9 +399,10 @@ class DecisionEngine:
 
     def shutdown(self, wait: bool = False) -> None:
         """Idempotent: safe to call from a stop path, a test, or twice."""
-        executor = self._executor
-        self._executor = None
-        self._pending = None
+        with self._pending_lock:
+            executor = self._executor
+            self._executor = None
+            self._pending = None
         if executor is not None:
             executor.shutdown(wait=wait, cancel_futures=True)
 
