@@ -445,7 +445,18 @@ class Runner:
         import cv2
 
         win = "MLBB Cooking Agent — live"
-        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        try:
+            cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        except cv2.error as exc:
+            # `opencv-python-headless` has no GUI backend, and `namedWindow` raises
+            # rather than degrading — which killed a run at startup, before any tap.
+            # Falling back to the headless loop keeps the round alive and tells the
+            # operator how to actually watch, instead of aborting a live session on a
+            # display detail.
+            print(f"preview unavailable ({str(exc).splitlines()[0][:80]}…)")
+            print("running headless. To watch, mirror the phone separately:")
+            print(f"  scrcpy --no-audio --max-fps 30")
+            return self._run_headless(duration)
         self.agent.start()
         deadline = time.monotonic() + duration
         while not self.stop_event.is_set() and time.monotonic() < deadline:
@@ -609,7 +620,8 @@ def cmd_journal(config, args, logger) -> int:
 
 
 def cmd_run(config, args, logger) -> int:
-    dry_run = bool(config.get("runtime.dry_run", True)) and not args.live
+    live = bool(getattr(args, "live", False))
+    dry_run = bool(config.get("runtime.dry_run", True)) and not live
     if not dry_run and not args.yes:
         print("LIVE MODE: this will send real taps to your phone.")
         print("Run inside the Undersea Restaurant minigame, phone unlocked, scrcpy open.")
@@ -622,10 +634,13 @@ def cmd_run(config, args, logger) -> int:
     blocked = _journal_gate(config, dry_run)
     if blocked is not None:
         return blocked
-    if dry_run and args.live:
-        config = config.with_overrides({"runtime": {"dry_run": False}})
-    elif dry_run:
-        config = config.with_overrides({"runtime": {"dry_run": True}})
+    # Push the resolved mode into the config the Runner reads. This used to be
+    # `if dry_run and args.live: ...`, which can never be true: `dry_run` is already
+    # False whenever `--live` was passed, so the override was dead code and
+    # `main.py run --live` silently started a DRY session while the log looked like a
+    # live attempt. Failing safe, but the flag lied — an operator would conclude the
+    # bot "does not work" when it had simply never tapped.
+    config = config.with_overrides({"runtime": {"dry_run": dry_run}})
     jsonl = JsonlLog(log_subdir(config.resolve_path(config.get("logging.dir")), "events")
                      / "events.jsonl", new_run=True)
     runner = Runner(config, args, logger, jsonl)
