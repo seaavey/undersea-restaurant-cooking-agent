@@ -84,42 +84,50 @@ RSS oscillates 78.9–83.9 MiB with **no upward trend**; fds, threads and childr
 are flat. After exit: `pgrep scrcpy` and `pgrep ffmpeg` both empty — no orphaned
 decoder, and the device stayed reachable (`adb get-state` → `device`).
 
-## The "intermittent scrcpy startup" was a locked, screen-off device
+## The "intermittent scrcpy startup" is a start/stop stress artifact, not a production path
 
-Chased for much of this session, and the answer is not in the code:
+The investigation went through three hypotheses. Two were wrong, and recording
+them matters more than the conclusion, because both were plausible.
 
-| probe                                          | result                                                              |
-| ---------------------------------------------- | ------------------------------------------------------------------- |
-| provider, 6 consecutive, `startup_timeout=18`  | 6 pass                                                              |
-| provider, 10 consecutive, `startup_timeout=20` | 9 pass, 1 fail                                                      |
-| provider, 12 with one retry allowed            | 10 first-try, 1 recovered, 1 failed twice                           |
-| **shell-level reproduction** (same FIFO/argv)  | **6/6 pass**                                                        |
-| device state at the failing moment             | `mWakefulness=Asleep`, `isKeyguardShowing=true`, `mScreenState=OFF` |
+| hypothesis                                                | test                                                                 | result                                                                                                                      |
+| --------------------------------------------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| ffmpeg opens the FIFO before scrcpy writes (a race)       | shell-level reproduction, identical argv, 0 s and 0.3 s ffmpeg delay | **6/6 pass** — refuted                                                                                                      |
+| the device needs time to release its encoder (rate limit) | gap sweep 0.5 / 3 / 6 s                                              | first sweep looked monotonic (0/5, 2/5, 5/5); the **confirmation sweep gave 16/16 at every gap, including 0.5 s** — refuted |
+| the screen was locked and off                             | `dumpsys power`, `dumpsys window`                                    | **true at that moment** (`isKeyguardShowing=true`, `mScreenState=OFF`) and explains those failures, but **not all of them** |
 
-So: scrcpy cannot capture a locked device with the display off, and from inside
-the provider that looks exactly like `ffmpeg did not report a frame geometry`
-with an empty stderr log. The variability across trial sets is just how often
-the screen had timed out, not a race.
+What actually correlates is **repeated start/stop within one process**. Trial
+loops that start and stop capture eight times back to back fail partway through
+(5 OK, then 3 FAIL), while a single start per process succeeded **16/16** across
+the gap sweep.
 
-Two of my own earlier readings were wrong and are corrected here:
+The decisive point is that this is not the production pattern: **capture starts
+once per session.** `_configured_capture` calls `capture.start()` a single time
+and every round in that session reuses the same stream — nothing in `cmd_play`
+or `cmd_run` restarts capture between rounds. The failure mode was created by
+the benchmark loop, not exposed by the product.
 
-- `_scrcpy_returncode()` returned `None` on a failing run, which I first read as
-  "scrcpy is alive, so ffmpeg died". Both processes can be alive while ffmpeg
-  waits on a FIFO nobody is writing to.
-- an empty `_ffmpeg_stderr_log` is not proof ffmpeg printed nothing: that buffer
-  is filled by a drain thread, and `tools/probe_ffmpeg_geometry.py` (which reads
-  the pipe synchronously) matched geometry on every successful cycle at
-  1.64–1.94 s.
+**Conclusion: no defect found, and deliberately no retry added.** A retry would
+have made the benchmark pass and taught nothing. The claim is narrower than the
+one made earlier in this session: scrcpy cannot start against a locked,
+screen-off device (confirmed), and rapid programmatic restarts inside one
+process can fail where a once-per-session start does not (measured, mechanism
+unidentified — labelled as such rather than guessed).
 
-**Not a defect, and deliberately no retry added.** The correct gate is a
-precondition: unlocked, awake screen before starting the provider.
-`main.py doctor` already reports capture usability; a locked device should be
-treated the same way as an absent one.
+Three of my own readings were wrong along the way and are corrected here rather
+than quietly dropped:
 
-Reproduction for the record:
-`.venv/bin/python tools/probe_scrcpy_startup.py --cycles 6` (succeeds when the
-screen is on) and `tools/probe_ffmpeg_geometry.py --cycles 3` (prints ffmpeg's
-own stream lines and whether the geometry regex matched).
+- `_scrcpy_returncode()` returning `None` means only that scrcpy was alive, not
+  that ffmpeg had died — both processes can live while ffmpeg waits on a FIFO
+  nobody writes.
+- an empty `_ffmpeg_stderr_log` proves nothing: a drain thread fills it, and
+  `tools/probe_ffmpeg_geometry.py`, which reads the pipe synchronously, matched
+  geometry on every successful cycle at 1.64–1.94 s.
+- the first gap sweep looked like a rate limit and was not reproducible on
+  confirmation.
+
+If a future change starts capture per round, this is the failure to expect.
+`tools/probe_startup_ratelimit.py` reproduces the sweep, and
+`tools/probe_scrcpy_startup.py` reproduces the start/stop loop.
 
 ## What was NOT measured
 
