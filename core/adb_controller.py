@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Iterable, Protocol
 
@@ -148,6 +149,7 @@ class AdbController:
         retry_delay: float = 0.35,
         timeout: float = 12.0,
         dry_run: bool = False,
+        max_history: int = 500,
     ):
         self.runner = runner or SubprocessAdbRunner(adb_path)
         self.adb_path = adb_path
@@ -156,7 +158,12 @@ class AdbController:
         self.timeout = timeout
         self.dry_run = dry_run
         self._serial = serial
-        self._actions: list[ActionResult] = []
+        #: Bounded audit trail of dispatched commands. It used to be an unbounded
+        #: list: a long unattended session appended one ActionResult per command
+        #: (each carrying its decoded stdout) and nothing ever released them.
+        #: History is a debugging convenience, not evidence, so the newest
+        #: `max_history` entries are kept and the oldest are dropped.
+        self._actions: deque[ActionResult] = deque(maxlen=max(1, int(max_history)))
 
     # ---------------------------------------------------------------- device
     @property

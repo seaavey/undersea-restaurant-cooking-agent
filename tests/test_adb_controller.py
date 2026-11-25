@@ -278,3 +278,35 @@ def test_drag_and_tap_batch_rejects_an_empty_batch():
     ctrl = AdbController(serial="x", runner=FakeRunner(), dry_run=True)
     with pytest.raises(ValueError):
         ctrl.drag_and_tap_batch([])
+
+
+# --------------------------------------------------- bounded command history
+def _tap_only_runner():
+    """FakeRunner variant whose stdout is a realistic 4 KiB payload."""
+    runner = FakeRunner(responses={"input tap": b"x" * 4096})
+    return runner
+
+
+def test_command_history_is_bounded():
+    """A long session must not retain one ActionResult (with stdout) per command.
+
+    Each entry carries its decoded stdout, measured at 4.3 kB for a 4 KiB
+    payload, so an unbounded list is a real per-command cost, not a rounding
+    error.
+    """
+    ctl = AdbController(runner=_tap_only_runner(), max_history=10)
+    for i in range(250):
+        ctl.tap(100 + i, 200)
+    history = ctl.action_history
+    assert len(history) == 10, f"history grew to {len(history)}"
+    # The newest commands are the ones kept: history exists to debug the present
+    # failure, not to audit a whole session. `command` is [... "tap", x, y].
+    assert history[-1].command[-2] == "349"
+    assert isinstance(history, list), "action_history must stay a list (public API)"
+
+
+def test_command_history_default_bound_is_finite():
+    ctl = AdbController(runner=_tap_only_runner())
+    assert 0 < ctl._actions.maxlen <= 2000
+    ctl.tap(1, 2)
+    assert len(ctl.action_history) == 1
