@@ -377,3 +377,266 @@ structural inefficiency.
 `self.observation.as_dict()` is passed to the executor once per action: **0.038
 ms** p50 and 3202 bytes, and no `json.dumps` on that path (the executor only
 reads the dict). Not worth touching.
+
+---
+
+# Audit phase — correctness and safety gates
+
+The offline optimisation phase is closed. This phase added no
+micro-optimisation. It found three defects that the optimisation work had
+introduced or left unenforced, one pre-existing silent-failure path, and it
+replaced a self-validating equivalence claim with a held-out one. Every number
+below is measured on the tree at `6498a26`.
+
+## Phase 1 — the real baseline, and why 597 was never reproducible
+
+The `597` figure cannot be reproduced from any tree in the repository. It was a
+**worktree** measurement that included untracked scratch files, and the same
+report gave `592` for a clean checkout — a difference the report attributed to
+environment skips. Quoting both in one place is what made the numbers look like
+they moved.
+
+The reproducible baseline is the parent of this phase's first commit, measured
+in a throwaway worktree with the same interpreter:
+
+| tree                                    | passed  | skipped | warnings |
+| --------------------------------------- | ------- | ------- | -------- |
+| `4c3bcec` (audit start), clean worktree | **677** | 38      | 1        |
+| `6498a26` (audit end), clean worktree   | **737** | 38      | **0**    |
+| `6498a26`, working tree with `logs/`    | 732     | 29      | **0**    |
+
+Two things to read carefully there:
+
+- skips are **38 in a clean worktree, 29 with `logs/` present** — nine tests
+  need recorded artefacts that are gitignored, so a clean checkout skips them.
+  That is the entire source of the "592 vs 596" confusion, and it is
+  environmental, not a lost test.
+- the working-tree run collects five fewer tests than the clean run. Nothing was
+  deleted: the difference is the nine conditional tests, some of which collect
+  differently when fixtures exist. The like-for-like comparison is
+  clean-vs-clean, which is `677 → 737`.
+
+Nothing was deleted or skipped to move a number.
+
+## Phase 2 — journal durability: three faults, all real
+
+### D1 (P0) — a possibly-sent ticketed tap was classified retryable
+
+`outcome_of` mapped "intent with no dispatch record" to `not_dispatched`,
+documented as _safe to retry_. For an `IRREVERSIBLE` action that premise is
+false, because the intent is written **before** the gesture:
+
+| world                                       | bytes on disk   | old verdict      | truth                                 |
+| ------------------------------------------- | --------------- | ---------------- | ------------------------------------- |
+| died before the tap                         | one intent line | `not_dispatched` | correct                               |
+| tap reached Android, dispatched record lost | one intent line | `not_dispatched` | **wrong — retry spends a 2nd ticket** |
+
+The two worlds are byte-identical, so no classifier can separate them. The only
+safe answer is `dispatch_unknown`, resolved through `reconcile` with a fresh
+observation. Reversible actions keep `not_dispatched`, because repeating a serve
+costs one wasted gesture and nothing else.
+
+### D2 (P0) — the dispatched record was not durable, which created world 2
+
+`note_dispatched` was `durable=False` for every action. The intent-only fsync
+policy was justified by _append ordering_, which covers a process crash but not
+a power cut: ordering establishes that the intent is written first, not that
+either survives. The `dispatched` record is precisely the record that rules out
+`not_dispatched`, so it is now fsync'd for `IRREVERSIBLE` actions.
+
+| record     | action class | fsync | measured p50 |
+| ---------- | ------------ | ----- | ------------ |
+| intent     | all          | yes   | 0.906 ms     |
+| dispatched | irreversible | yes   | 0.906 ms     |
+| dispatched | reversible   | no    | **0.011 ms** |
+| verified   | all          | no    | 0.011 ms     |
+
+Cost per round: at most two irreversible dispatches = **1.8 ms** against an 808
+ms tick. `tools/benchmark_journal_durability.py` measures it and fails if the
+reversible path ever starts paying the fsync.
+
+Why the earlier 12/12 SIGKILL trials passed: **SIGKILL preserves the page
+cache**, so a `write()`n record is still readable afterwards. That experiment
+establishes process-crash safety and says nothing about power loss.
+`tests/test_journal_power_loss.py` models the power cut at the Python level —
+only records the writer declared durable survive — and walks all eight
+boundaries.
+
+### D3 (P0) — nothing read the journal
+
+`ActionJournal.unresolved()` had **no caller outside tests** (verified with `rg`
+over the whole tree). A durable record that nothing reads protects nothing: a
+process that died after tapping `Mulai` left evidence the next `play` never
+looked at, and bought another round.
+
+`core/journal_recovery.py` is the reader; `cmd_play` calls it as a preflight
+before navigation and before any ticket. It blocks on an unresolved irreversible
+action (exit 3), excludes the journal the current process is writing, reports
+reversible actions without blocking, escalates an intent-only irreversible
+action to `dispatch_unknown` when the file ends in a torn line, and lets a
+`verified` verdict outrank a torn tail. `main.py journal` is the operator half
+and refuses to reconcile without `--observed round_started|no_round`.
+
+Measured on this worktree: **33 journals scanned, 1 unresolved reversible
+action, 0 corrupt lines**, gate passes. The blocking path is covered by 15
+tests.
+
+## Phase 3 — advisor safety: an id match was executed as a stale action
+
+Admission checked that the chosen id was still offered, then took the `Action`
+from the candidate map stored when the request was **sent**. An answer always
+arrives ~1.5 ticks later (tick 808 ms p50, advisor 1358–1719 ms), so that map is
+stale by construction: the returned action carried the old dish, target and
+confidence.
+
+Now the candidate set is rebuilt from the observation passed to `poll_advice`.
+Two further defects surfaced while testing it:
+
+- **adoption counted agreement.** Picking the candidate the scheduler had
+  already picked was included in the 98.6 % figure, which is why adoption could
+  not be read as usefulness. `advice_agreed` now counts it separately, compared
+  on decision identity rather than on the dataclass (whose `reason`/`confidence`
+  legitimately differ). Usefulness is `adopted - agreed_with_scheduler`.
+- **the one-in-flight bound was not atomic.** The three-step read-modify-write
+  had no lock; 32 concurrent callers admitted **2** requests in the test,
+  breaking the bound that caps both network cost and queued answers. Now guarded
+  by `_pending_lock`.
+
+`_pending_by_id` is deleted: it was the stale store the bug depended on.
+
+Not claimed: that the advice is _good_. These tests prove it is applied to live
+state and that adoption is not misreported. Whether the advisor's pick beats the
+scheduler's needs annotated rounds, which do not exist yet.
+
+## Phase 4 — the 208-frame equivalence set was not a held-out set
+
+`verify_order_scales.py` keeps the scale pair that reproduces the baseline on
+all 208 frames, then reports agreement on those same 208 frames. Selection set
+and validation set were the same data, so `208/208` shows reproduction, not
+generalisation. Frames were also the wrong split unit: consecutive frames from
+one recording are near-duplicates — same customers, same dishes, often the same
+animation phase.
+
+`tools/verify_order_scales_heldout.py` splits by **capture session** (index mod
+3), deterministically, and compares observation semantics — template label,
+exact box, score to 3 dp — rather than hit counts.
+
+| split        | frames | with an order icon | identical | different |
+| ------------ | ------ | ------------------ | --------- | --------- |
+| selection    | 141    | 89                 | 141       | 0         |
+| **held-out** | **67** | **39**             | **67**    | **0**     |
+
+The `[0.75, 0.9]` trim reproduces the 5-scale baseline on 67 frames from
+sessions it was never fitted on, 39 of them on the ordering path. Limitation
+stated in the tool: one device, one game build, and 28 of the 67 held-out frames
+are off the ordering path.
+
+## Phase 5 — resource candidates, real status
+
+| candidate                | status                 | evidence                                                    |
+| ------------------------ | ---------------------- | ----------------------------------------------------------- |
+| `ActionExecutor.log`     | bounded (pre-existing) | trims to 250 at 500                                         |
+| `AdbController._actions` | **bounded this phase** | `deque(maxlen=500)`; 5000 appends stay ≤500                 |
+| decision traces          | bounded                | trims to 50 at 100; 500 rejections stay ≤100                |
+| Jev cache                | **bounded**            | TTL + `cache_max_entries=128`                               |
+| `_serve_results`         | bounded                | reset per round                                             |
+| `LatencyRecorder`        | bounded                | 50 000 adds → 100 kept, 49 900 counted truncated            |
+| frame ownership          | **fixed**              | `adopt` where ownership transfers, `copy` where it does not |
+| OpenCV threads           | **pinned to 1**        | −1.3 % wall, −10.2 % CPU                                    |
+| fds / children / threads | no leak                | 115 open/close cycles: +0, +0, +0                           |
+| subprocess lifecycle     | no orphan              | `scrcpy`/`ffmpeg` reaped on stop                            |
+
+Memory soak: **17.2 → 17.6 MiB over 200 rounds (+0.3 MiB)**, with 16 600 journal
+records, 8000 latency samples and 230 history entries. The assertion allows 8
+MiB of allocator noise, so it fails on growth rather than jitter.
+
+OpenCV single-thread caveat: the pin is process-wide via `cv2.setNumThreads(1)`.
+Every vision path in this repo goes through the same engine, so there is no
+second workload to regress; a future parallel scan would need its own
+measurement, and the pinned value is asserted in the existing test so it cannot
+be changed silently.
+
+## Phase 6 — storage: JSONL retained
+
+| architecture        | enqueue p50 | note                             |
+| ------------------- | ----------- | -------------------------------- |
+| synchronous JSONL   | 16.5 µs     | current                          |
+| buffered JSONL      | 2.1 µs      | loses the last buffer on crash   |
+| async batched JSONL | 1.9 µs      | adds a queue and a shutdown path |
+| SQLite WAL, batched | 27.8 µs     | 1.7× slower enqueue              |
+
+A 400-event round costs 6.6 ms of a 120 s round (0.005 %). SQLite's advantage is
+offline query latency (1.5 ms indexed vs 139 ms full parse), which nothing at
+runtime asks for. Journal durability is deliberately **independent** of this
+decision: it is a separate fsync'd file that the storage benchmark never
+touches.
+
+Reconsider if runtime queries become necessary, a round exceeds ~5000 events, or
+offline analysis needs a columnar source (DuckDB/Parquet), which would remain
+optional and offline-only.
+
+Correction carried forward from the earlier benchmark: SQLite does **not**
+corrupt on crash. Copying the `.db` without its `-wal` sidecar lost 11 776
+committed rows, and re-running the recovery with the sidecar intact returned
+`integrity_check=ok`. The first reading was a measurement error and is recorded
+here so it is not repeated.
+
+## Phase 7 — annotation readiness
+
+52 work items, **0 labels**. The validator refuses an `agent` annotator,
+requires ≥2 distinct evidence frames for `success`/`expired`, and requires none
+for `ambiguous`/`unscored` because they assert nothing. All-`unscored` prints
+`ABSENT GROUND TRUTH`, never 0 %.
+
+Metric arithmetic is validated against confusion matrices built by hand (14
+tests), including the two failure modes a single "accuracy" figure hides: a
+verifier that claims everything (recall 1.0, precision 0.33) and one that claims
+nothing (precision undefined, recall 0.0).
+
+The audit also documented a structural fact: `_agent_claim` returns only
+`probable_success` or `unknown` — **never `probable_failure`** — because pixels
+cannot prove a gesture definitely did not land. So recall is bounded by
+construction, and precision is the number that can genuinely be wrong.
+
+## Phase 8 — a silent stale-frame path, pre-existing
+
+The scrcpy geometry wait sat outside the `try` in `_read_frames`, so a stream
+that never reported its geometry killed the decoder thread while `self._error`
+stayed `None`: `capture()` kept returning the last frame as if healthy. It
+surfaced only as the suite's single remaining warning. Fixed; the suite now
+reports **zero warnings**.
+
+## Test results
+
+|                           | passed  | skipped | warnings | duration |
+| ------------------------- | ------- | ------- | -------- | -------- |
+| `4c3bcec`, clean worktree | 677     | 38      | 1        | 105 s    |
+| `6498a26`, clean worktree | **737** | 38      | **0**    | 118 s    |
+
++60 tests, counted per file rather than estimated:
+
+| file                                       | tests                               |
+| ------------------------------------------ | ----------------------------------- |
+| `tests/test_journal_recovery.py`           | 15                                  |
+| `tests/test_advisor_semantic_admission.py` | 15                                  |
+| `tests/test_serve_metric_arithmetic.py`    | 14                                  |
+| `tests/test_journal_power_loss.py`         | 10                                  |
+| `tests/test_memory_soak.py`                | 5                                   |
+| `tests/test_action_journal_boundaries.py`  | +1 (one unsafe test split into two) |
+| **total**                                  | **60**                              |
+
+Two existing tests asserted the unsafe `not_dispatched` premise. Both were
+corrected rather than deleted, with the reason written into the docstring, so
+the tree records why the premise was wrong instead of losing the question.
+
+## What is still not measured
+
+- Serve precision/recall — **no labels exist**. The infrastructure is ready; the
+  measurement needs a human looking at frames.
+- Any live-device figure — `adb devices` returned an empty list throughout this
+  phase. `docs/performance/device-validation-checklist.md` is the procedure,
+  marked NOT EXECUTED.
+- Whether the advisor's choices are better than the scheduler's, as opposed to
+  merely applied correctly.
+- Cross-device generalisation of the order-scale trim: held-out by session, not
+  by device or game build.
