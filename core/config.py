@@ -68,6 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "video_codec": "h264",
             "ffmpeg_path": "ffmpeg",
             "startup_timeout_seconds": 10.0,
+            "fps_mode": "",
         },
         "buffer": {
             # Capacity 1 = "newest frame only": older pending frames are dropped.

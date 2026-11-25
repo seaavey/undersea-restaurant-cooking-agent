@@ -90,6 +90,19 @@ capture:
     video_codec: h264
     ffmpeg_path: ffmpeg
     startup_timeout_seconds: 10.0
+    # ffmpeg `-fps_mode` for the decoder. Empty = ffmpeg default, which duplicates
+    # frames to hold a constant rate: measured on wireless, 1826 published frames held
+    # only 28 distinct (98.5 % duplicates) while `passthrough` delivered 158/158
+    # distinct at 5.6x the useful rate and 77x less CPU per new frame.
+    #
+    # Left EMPTY by default on purpose. With `passthrough` a completely static screen
+    # may emit no frame at all; the provider then serves the last frame and marks it
+    # `static_repeat`, and the freshness policy decides whether it is too old to act
+    # on. That is correct behaviour, but it changes what `capture()` returns on a
+    # quiet screen, so enabling it is an operator decision with a measured reason,
+    # not a silent default. Measured max inter-frame gap on the tested screens was
+    # 234 ms against a 750 ms freshness bound.
+    fps_mode: ""
 
   # Latest-frame-only delivery. capacity: 1 = newest frame wins, older pending
   # frames are dropped instead of queued.

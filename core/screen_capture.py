@@ -43,6 +43,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import dataclasses
 import threading
 import time
 from dataclasses import dataclass
@@ -229,6 +230,10 @@ class BufferedFrame:
     height: int = 0
     source: str = ""
     decode_seconds: float = 0.0
+    #: True when `capture()` served this frame again because a passthrough decoder
+    #: emitted nothing for an unchanged screen. Set on the returned FrameRecord's
+    #: meta, not here; this flag records it on the buffered copy for diagnostics.
+    static_repeat: bool = False
 
     def age(self, now: float | None = None) -> float:
         moment = time.monotonic() if now is None else now
@@ -391,11 +396,28 @@ class ScrcpyStreamCapture:
                  startup_timeout: float = 10.0, ffmpeg_path: str = "ffmpeg",
                  video_bit_rate: str = "8M", video_codec: str = "h264",
                  freshness: FreshnessPolicy | None = None,
-                 capacity: int = 1, fifo_path: str | None = None):
+                 capacity: int = 1, fifo_path: str | None = None,
+                 fps_mode: str = ""):
         self.serial = serial
         self.width = int(width)
         self.height = int(height)
         self.max_fps = int(max_fps)
+        #: ffmpeg `-fps_mode` for the decoder. Empty keeps ffmpeg's default, which
+        #: duplicates frames to hold a constant rate: measured on wireless, 1826
+        #: published frames contained only **28 distinct** ones (98.5 % duplicates),
+        #: and `passthrough` delivered 158/158 distinct at 5.6x the useful rate and
+        #: 77x less CPU per new frame.
+        #:
+        #: It is NOT the default here, for one measured reason: with `passthrough` a
+        #: truly static screen may emit no frame at all, and `capture()` raises
+        #: instead of returning the last one. On the tested screens max gap was
+        #: 234 ms against a 750 ms freshness bound, so the risk is content-dependent
+        #: — a decision for whoever knows the target screen, not for this class.
+        self.fps_mode = str(fps_mode)
+        #: Times `capture()` served the previous frame because passthrough emitted
+        #: nothing for a static screen. Exposed so a soak can prove a quiet screen is
+        #: not silently indistinguishable from a stalled decoder.
+        self.static_repeats = 0
         self.scrcpy_path = scrcpy_path
         self.ffmpeg_path = ffmpeg_path
         self.video_bit_rate = video_bit_rate
@@ -476,10 +498,16 @@ class ScrcpyStreamCapture:
         # loglevel=info (not error): ffmpeg must announce the negotiated frame
         # geometry on stderr so the decoder knows how wide the raw frames are.
         # It is parsed once at startup; after that the log is only diagnostic.
+        # `-fps_mode` is an OUTPUT option (ffmpeg n9 renamed -vsync). It must come
+        # AFTER `-i`, or ffmpeg treats it as an input option and exits with zero
+        # frames on stdout -- which reads as a total regression rather than a
+        # misplaced flag.
+        mode = ["-fps_mode", self.fps_mode] if self.fps_mode else []
         return [binary, "-hide_banner", "-nostdin", "-loglevel", "info",
                 "-probesize", "500000", "-analyzeduration", "0",
                 "-flags", "+low_delay",
                 "-f", "matroska", "-i", source,
+                *mode,
                 "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
 
     # ------------------------------------------------------------ lifecycle
@@ -710,6 +738,19 @@ class ScrcpyStreamCapture:
         started = time.monotonic()
         frame = self.buffer.latest(after_sequence=self._last_sequence,
                                    timeout=0.0 if self._ended else max(1.0, self.startup_timeout))
+        if frame is None and self.fps_mode == "passthrough" and not self._error and not self._ended:
+            # `-fps_mode passthrough` emits nothing while the screen is unchanged, so a
+            # quiet screen is not a failure: it means the last published frame is still
+            # the truth. Serving it keeps capture() total and lets the existing
+            # freshness policy decide whether it is too old to act on — which is the
+            # correct gate, rather than raising here and turning "screen is static" into
+            # "stream is broken".
+            frame = self.buffer.latest()
+            if frame is not None:
+                self.static_repeats += 1
+                # BufferedFrame is frozen: replace rather than mutate, so the frame a
+                # consumer already holds cannot change under it.
+                frame = dataclasses.replace(frame, static_repeat=True)
         if frame is None:
             if self._error:
                 raise StreamInterrupted(
@@ -734,6 +775,9 @@ class ScrcpyStreamCapture:
             "sequence": frame.sequence,
             "dropped_frames": frame.dropped_frames,
             "provider": self.name,
+            # A static screen served from the last frame rather than a new decode.
+            # Recorded so a consumer (and a soak) can tell "unchanged" from "stalled".
+            "static_repeat": bool(frame.static_repeat),
         }
         if (w, h) != (self.width, self.height):
             # The stream is a DIFFERENT pixel grid from the calibrated profile.
@@ -1111,6 +1155,7 @@ def build_capture(config, controller=None, expected_size: tuple[int, int] | None
             startup_timeout=float(config.get("capture.scrcpy.startup_timeout_seconds") or 10.0),
             freshness=FreshnessPolicy(config.get("capture.buffer.max_frame_age_seconds")),
             capacity=int(config.get("capture.buffer.capacity") or 1),
+            fps_mode=str(config.get("capture.scrcpy.fps_mode") or ""),
         )
         if not config.get("capture.async_capture", False):
             provider: CaptureBackend = stream

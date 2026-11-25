@@ -270,6 +270,7 @@ def make_provider(kind: str, controller, config, serial: str, size: tuple[int, i
             scrcpy_path=str(config.get("capture.scrcpy_path") or "scrcpy"),
             video_bit_rate=str(config.get("capture.scrcpy.video_bit_rate") or "8M"),
             startup_timeout=float(config.get("capture.scrcpy.startup_timeout_seconds") or 10.0),
+            fps_mode=str(config.get("capture.scrcpy.fps_mode") or ""),
         )
     raise ValueError(f"unknown provider {kind!r}; expected one of {PROVIDERS}")
 
