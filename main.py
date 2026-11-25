@@ -892,7 +892,12 @@ def cmd_play(config, args, logger) -> int:
     ticket_guard = TicketGuard(adb=controller)
     nav = build_navigator(config, controller, capture, engine, logger=logger,
                           dry_run=dry_run, visual_advisor=jev_client,
-                          ticket_reader=ticket_guard.read_entry_affordable)
+                          ticket_reader=ticket_guard.read_entry_affordable,
+                          # The navigator issues TAP_MULAI and CONFIRM_ROUND_END itself,
+                          # so it needs the same durable journal the executor uses. On the
+                          # first live round those two gestures spent the ticket and were
+                          # the only ones missing from the journal.
+                          journal=journal)
     # Spending a ticket is a separate, explicit authorisation from going live. The flag
     # is threaded into the navigator here because nothing in cmd_play set it before, so
     # `play --live` could navigate but never start a round.

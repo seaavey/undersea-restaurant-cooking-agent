@@ -224,6 +224,7 @@ class GameNavigator:
         launcher: Callable[[], None] | None = None,
         visual_advisor: Any = None,
         ticket_reader: Callable[[], Any] | None = None,
+        journal: Any | None = None,
     ):
         cfg = config or {}
         self.controller = controller
@@ -289,6 +290,16 @@ class GameNavigator:
         # Explicit caller decision. Navigation alone never spends a ticket.
         self.allow_ticket_spend = bool(cfg.get("allow_ticket_spend", False))
         self.dry_run = bool(cfg.get("dry_run", True))
+        #: Durable journal for the irreversible navigation gestures.
+        #:
+        #: `TAP_MULAI` and `CONFIRM_ROUND_END` are issued HERE, not by ActionExecutor,
+        #: and measured on the first live round they were the only gestures that spent a
+        #: ticket — yet neither reached the journal, because the navigator had none. The
+        #: whole point of the journal is that a ticketed tap is written down before it is
+        #: sent, so leaving the navigator out meant the durability work protected the
+        #: serves and not the purchase.
+        self.journal = journal
+        self._journal_seq = 0
 
         self._stop = False
         self._steps: list[Step] = []
@@ -591,6 +602,23 @@ class GameNavigator:
             self._steps.append(step)
             return state_before, "dry run: no input sent"
 
+        # Journal the irreversible navigation gestures BEFORE the tap. `TAP_MULAI` buys
+        # a round and `CONFIRM_ROUND_END` closes one; both are exactly the class the
+        # journal exists for, and both are issued from here rather than ActionExecutor.
+        # Written for the irreversible action types only, so ordinary navigation taps do
+        # not pay a write per step.
+        journal_id = ""
+        if self.journal is not None and not self.dry_run:
+            from .action_journal import IRREVERSIBLE
+            if action in IRREVERSIBLE:
+                self._journal_seq += 1
+                journal_id = f"nav:{action}#{self._journal_seq}"
+                self.journal.note_intent(journal_id, action,
+                                         point=mapped.as_tuple(),
+                                         gesture_kind="tap",
+                                         state_before=state_before,
+                                         confidence=round(signal.confidence, 3))
+
         self.controller.tap(mapped.x, mapped.y)
         step.tapped = True
         self.logger("navigator", {"action": action, "tap": mapped.as_tuple(),
@@ -613,6 +641,19 @@ class GameNavigator:
             step.after_shot = self._save(after_png if after_png else after_img,
                                          f"{after_state.lower()}_{action}")
         self._steps.append(step)
+
+        # Close the journal entry with what the screen actually did. `dispatched` means
+        # the tap was sent (not that the game accepted it); `verified` is the transition
+        # check. Without this an intent from a ticketed tap would stay unresolved forever
+        # and the preflight would block every later run.
+        if journal_id and self.journal is not None:
+            self.journal.note_dispatched(journal_id, action, ok=True,
+                                         gesture="tap",
+                                         changed=bool(step.changed),
+                                         diff=round(step.diff, 2))
+            self.journal.note_verified(journal_id, action, verified=after_state in wanted,
+                                       reason=f"state {state_before} -> {after_state}",
+                                       changed=bool(step.changed))
 
         if after_state in wanted:
             return after_state, f"reached {after_state}"
@@ -952,7 +993,7 @@ class GameNavigator:
 
 def build_navigator(config, controller, capture, engine, logger=None,
                     dry_run: bool = True, visual_advisor=None,
-                    ticket_reader=None) -> GameNavigator:
+                    ticket_reader=None, journal=None) -> GameNavigator:
     """Wire a GameNavigator from a Config object (no game coordinates here)."""
     cfg = config.section("navigator") if hasattr(config, "section") else (config or {})
     cfg = dict(cfg)
@@ -977,4 +1018,5 @@ def build_navigator(config, controller, capture, engine, logger=None,
                 _as_log_fn(logger)("navigator", {"profile_load_warning": str(exc)})
     return GameNavigator(controller, capture, engine, config=cfg, logger=logger,
                          shot_dir=shot_dir, forbidden=forbidden,
-                         visual_advisor=visual_advisor, ticket_reader=ticket_reader)
+                         visual_advisor=visual_advisor, ticket_reader=ticket_reader,
+                         journal=journal)
