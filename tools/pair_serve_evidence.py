@@ -41,6 +41,13 @@ from core.serve_annotation import SCHEMA  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
+#: A before/after pair is evidence about one serve only if the frames are close
+#: enough to bracket it. Measured over the saved capture sessions, the screenshot
+#: path yields pairs spanning a whole round (~126 s), where a card disappearing
+#: cannot be attributed to any one action. Two seconds is generous for a gesture
+#: plus its settle (measured settle 0.35 s, serve 0.25 s, verify recapture ~0.5 s).
+ACTION_WINDOW_SECONDS = 2.0
+
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
@@ -217,6 +224,34 @@ def main() -> int:
     if items and not frames:
         print("\nNOTE: no frames were supplied, so no item carries a frame pair.")
         print("      Run again with --frames or --screenshots to make the items usable.")
+
+    # A pair is only evidence about a *serve* if the two frames bracket that serve.
+    # The screenshot path can only offer whole-stage snapshots (TAP_MULAI ...
+    # CONFIRM_ROUND_END), which bracket an entire round: a card that disappeared
+    # somewhere in those 126 seconds says nothing about one specific action. Emitting
+    # 52 such items invites a human to "score" them, and 52 unscoreable items are
+    # worse than zero because they look like a dataset.
+    gaps: list[float] = [float(g) for i in items
+                         if (g := i.get("gap_seconds")) is not None]
+    if gaps:
+        worst = max(gaps)
+        narrow = sum(1 for g in gaps if g <= ACTION_WINDOW_SECONDS)
+        print(f"\nevidence windows: {narrow}/{len(gaps)} items bracket their action "
+              f"within {ACTION_WINDOW_SECONDS:.0f}s (max gap {worst:.1f}s)")
+        if narrow == 0:
+            distinct_before = len({i.get("before_frame") for i in items})
+            distinct_after = len({i.get("after_frame") for i in items})
+            print("  NOT ACTION-LEVEL EVIDENCE. Every item's 'before' and 'after' come")
+            print("  from the same whole-round snapshot pair "
+                  f"({distinct_before} distinct before, {distinct_after} distinct after "
+                  f"frame for {len(items)} items).")
+            print("  A card that vanished anywhere in that window cannot be attributed to")
+            print("  one action, so these items cannot be scored honestly.")
+            print("  Fix: record a session so --frames provides per-tick frames")
+            print("       (.venv/bin/python tools/record_session.py --fps 2), then re-run")
+            print("       this tool with --frames. See docs/serve-annotation.md.")
+            print(f"  Wrote the file anyway so the gap is inspectable, but treat it as")
+            print("  ABSENT GROUND TRUTH, not as 52 annotations awaiting labels.")
     return 0
 
 
