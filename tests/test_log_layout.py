@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_every_log_kind_has_its_own_subdirectory(tmp_path: Path):
-    for kind in ("session", "events", "round", "journal", "report"):
+    for kind in ("session", "events", "round", "journal", "report", "labels"):
         sub = main.log_subdir(tmp_path, kind)
         assert sub.parent == tmp_path
         assert sub.is_dir(), f"{kind} must create its directory"

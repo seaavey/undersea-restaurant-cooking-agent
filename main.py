@@ -109,6 +109,7 @@ LOG_SUBDIRS = {
     "round": "rounds",          # play_round_events-<stamp>-<pid>.jsonl
     "journal": "journals",      # action_journal-<stamp>-<pid>.jsonl
     "report": "reports",        # navigator_report.json / play_report.json
+    "labels": "labels",         # serve-verification work items / human labels
 }
 
 
