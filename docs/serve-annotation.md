@@ -69,3 +69,33 @@ columns, because the two directions answer different questions:
 
 Matching is by `(round, customer)`, never by action index: a re-plan can drop an
 action and shift every later index by one.
+
+## The verifier has no "failure" verdict, and that shapes every number
+
+The agent's bucket is one of two values, not three:
+
+- `probable_success` — the verification frame showed the change the action
+  intended;
+- `unknown` — it did not.
+
+There is no `probable_failure`. The pixels can show a card still present, but
+they cannot show that a gesture which left the process definitely never landed,
+so claiming failure would be claiming more than the evidence supports. The
+columns of the cross-tab are therefore `probable_success` and `unknown` only.
+
+Two consequences, which a reader of the report must hold onto:
+
+1. **Recall is bounded by construction.** "Of the serves a human confirmed, how
+   many did the agent claim" can be depressed by caution alone. A low recall
+   with a high precision is the verifier being careful, not being wrong.
+2. **Precision is the number that can genuinely be wrong.** "Of the serves the
+   agent claimed, how many a human confirmed" is the false-positive rate, and
+   that is the one that costs a customer.
+
+`unknown_but_success` counts the first case explicitly, so conservatism is
+visible as conservatism rather than being silently folded into a miss.
+
+`tests/test_serve_metric_arithmetic.py` validates this arithmetic against
+confusion matrices built by hand — including the two failure modes a single
+"accuracy" figure hides: a verifier that claims everything (recall 1.0,
+precision 0.33) and one that claims nothing (precision undefined, recall 0.0).
