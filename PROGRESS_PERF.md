@@ -331,3 +331,49 @@ test that exercises the arithmetic.
 landscape frames, **128 actually contain an order icon** — the rest are
 entry/lobby/overlay frames. The 208/208 equivalence still holds, but it is now
 stated as 208 frames rather than implied to be 208 gameplay frames.
+
+### F14 — surplus frame copy in the scrcpy publish path (CONFIRMED, fixed)
+
+The scrcpy decoder already builds a fresh array per frame
+(`np.frombuffer(...).reshape(...).copy()` — mandatory, because `frombuffer` is a
+view over `bytes(raw)`). `LatestFrameBuffer.publish` then copied it again.
+
+| fact                    | value        |
+| ----------------------- | ------------ |
+| one full-frame copy     | 0.557 ms p50 |
+| bytes per copy          | 3.32 MiB     |
+| peak RSS, 2 live frames | +3.3 MiB     |
+
+`publish(..., intent="adopt")` now skips that copy **only where ownership
+actually transfers**. Checked per call site rather than assumed:
+
+- scrcpy decoder — `pixels` is freshly built and never read or mutated again on
+  that thread, so it adopts;
+- `AsyncCapture` — keeps `record` in `self._last_record`, so ownership is NOT
+  transferred and it keeps copying. Skipping the copy there would let a later
+  reuse rewrite a frame the consumer is reading.
+
+The default intent remains `copy`, so an unmodified call site keeps the safe
+behaviour, and `tests/test_frame_buffer_ownership.py` pins the distinction (a
+mutated producer buffer must not be visible through the buffer).
+
+### F15 — repeated detection per tick (measured, ALREADY OPTIMAL)
+
+Serve verification reuses the post-action frame instead of re-capturing and
+re-detecting. Measured over all saved rounds:
+
+| `serve_verify` source      | count |
+| -------------------------- | ----- |
+| `after_frame` (prefetched) | 1474  |
+| `recapture` (fallback)     | 98    |
+
+**96.2 %** of verifications already avoid the second capture+detect, and the 6.2
+% that recapture are the ones where the prefetched frame could not answer. A log
+line reading `"source": "recapture"` is the diagnostic to chase, not a
+structural inefficiency.
+
+### F16 — observation serialisation on the hot path (measured, NO ACTION)
+
+`self.observation.as_dict()` is passed to the executor once per action: **0.038
+ms** p50 and 3202 bytes, and no `json.dumps` on that path (the executor only
+reads the dict). Not worth touching.
