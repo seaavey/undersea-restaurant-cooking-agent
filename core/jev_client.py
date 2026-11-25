@@ -147,6 +147,16 @@ class JevConfig:
     max_requests_per_minute: int = 6
     min_seconds_between_requests: float = 4.0
     cache_ttl_seconds: float = 6.0
+    #: Hard cap on retained cache entries. The TTL decides when an entry may no
+    #: longer be *used*; this decides how many may be *stored*. Without it the
+    #: cache grew for the whole session (one JevResponse per distinct state
+    #: digest, including the raw model text) and nothing ever evicted.
+    cache_max_entries: int = 128
+    #: Worst time a caller will wait for an advisor answer on the fast path.
+    #: The deterministic scheduler is authoritative, so waiting is always paid
+    #: against the round's remaining time; measured calls sit at p50 1.47 s /
+    #: max 1.72 s, so a deadline inside that band returns "no advice yet".
+    advisor_deadline_seconds: float = 0.0
     confidence_floor: float = 0.6
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
     temperature: float = 0.0
@@ -165,6 +175,8 @@ class JevConfig:
             max_requests_per_minute=int(cfg.get("max_requests_per_minute", 6)),
             min_seconds_between_requests=float(cfg.get("min_seconds_between_requests", 4.0)),
             cache_ttl_seconds=float(cfg.get("cache_ttl_seconds", 6.0)),
+            cache_max_entries=max(1, int(cfg.get("cache_max_entries", 128))),
+            advisor_deadline_seconds=max(0.0, float(cfg.get("advisor_deadline_seconds", 0.0))),
             confidence_floor=float(cfg.get("confidence_floor", 0.6)),
             providers=providers,
             temperature=float(cfg.get("temperature", 0.0)),
@@ -255,9 +267,37 @@ class JevClient:
         self.keys = api_keys or {}
         self.limiter = RateLimiter(max_calls=config.max_requests_per_minute, period=60.0, clock=self.clock)
         self._last_call: float | None = None
+        #: digest -> (stored_at, response). Bounded by `cache_max_entries`;
+        #: see `_store_cache`.
         self._cache: dict[str, tuple[float, JevResponse]] = {}
+        self.cache_hits = 0
+        self.cache_evictions = 0
         self.failures = 0
         self.calls = 0
+
+    # -------------------------------------------------------------- caching
+    def _store_cache(self, digest: str, resp: JevResponse, now: float) -> None:
+        """Store one response, evicting expired entries then the oldest ones.
+
+        Two bounds, for two different reasons:
+
+        * TTL — an entry older than `cache_ttl_seconds` is no longer a usable
+          answer about the current screen, so it is dropped rather than kept.
+        * size — a long session sees many distinct digests; retaining one
+          response (plus the raw model text) per digest forever is a leak, not a
+          cache. Eviction is by oldest store time, i.e. the least likely to still
+          be inside its TTL.
+        """
+        ttl = self.config.cache_ttl_seconds
+        if ttl > 0:
+            for key in [k for k, (ts, _) in self._cache.items() if now - ts >= ttl]:
+                del self._cache[key]
+        self._cache[digest] = (now, resp)
+        limit = self.config.cache_max_entries
+        while len(self._cache) > limit:
+            oldest = min(self._cache, key=lambda k: self._cache[k][0])
+            del self._cache[oldest]
+            self.cache_evictions += 1
 
     # ----------------------------------------------------------- transport
     def _api_key(self, provider_name: str, conf: dict[str, Any]) -> str:
@@ -309,6 +349,7 @@ class JevClient:
         now = self.clock.now()
         if cached and (now - cached[0]) < self.config.cache_ttl_seconds:
             resp = cached[1]
+            self.cache_hits += 1
             return JevResponse(choice=resp.choice, reason=resp.reason, raw=resp.raw,
                                provider=resp.provider, model=resp.model, latency=0.0, cached=True,
                                confidence=resp.confidence, probabilities=resp.probabilities)
@@ -393,7 +434,7 @@ class JevClient:
         resp = JevResponse(choice=choice, reason=str(parsed.get("reason", ""))[:200], raw=text,
                            provider=provider, model=model, latency=latency,
                            confidence=conf_num, probabilities=probs)
-        self._cache[digest] = (self.clock.now(), resp)
+        self._store_cache(digest, resp, self.clock.now())
         return resp
 
     def diagnose_screen(self, png_bytes: bytes, signals: dict[str, float] | None = None,

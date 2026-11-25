@@ -130,6 +130,19 @@ jev:
   provider: codiv             # codiv (openjev-latest)
   visual_provider: codiv-visual
   timeout_seconds: 8.0
+  # MEASURED 2026-11-25: 22 advisor calls in a live round at p50 1.467 s / max
+  # 1.719 s, every one of them blocking the gameplay loop (no capture during the
+  # wait). The advisor is therefore consulted out-of-band by default: the
+  # deterministic answer is used immediately and an answer is adopted only for
+  # the frame it was asked about. Set false to restore blocking arbitration.
+  nonblocking_advisor: true
+  # How long an out-of-band answer stays admissible. A stale answer is worse
+  # than none, so this is deliberately shorter than a customer's patience.
+  advice_max_age_seconds: 2.5
+  # TTL decides when a cached answer may still be USED; max_entries decides how
+  # many may be STORED. Without the cap the cache grew for a whole session
+  # (one response, incl. raw model text, per distinct state digest).
+  cache_max_entries: 128
   # Codiv free tier allows 1,200 RPM / 100M System One input tokens; keep local guard well below that without starving 90s rounds.
   max_requests_per_minute: 60
   min_seconds_between_requests: 0.5

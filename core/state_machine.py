@@ -83,6 +83,10 @@ class CookingAgent:
         self.max_actions_before_resync = int(cfg.get("max_actions_before_resync", 40))
         self.unknown_recovery_attempts = int(cfg.get("unknown_state_recovery_attempts", 3))
         self.dry_run = bool(cfg.get("dry_run", True))
+        #: Consult the advisor out-of-band instead of blocking the tick on it.
+        #: Default true: a measured p50 1.47 s blocking call per ambiguous
+        #: decision is the largest avoidable stall in the loop.
+        self.nonblocking_advisor = bool(cfg.get("nonblocking_advisor", True))
         self.log = logger or (lambda msg, extra: None)
         self.preview_writer = preview_writer
         self.entry_gate = entry_gate
@@ -170,6 +174,7 @@ class CookingAgent:
             "recoveries": 0,
             "jev_calls": 0,
             "jev_fallbacks": 0,
+            "jev_stale": 0,
             "unknown_frames": 0,
             "entry": "pending",
         }
@@ -199,11 +204,23 @@ class CookingAgent:
 
     def stop(self) -> None:
         self._stop = True
+        self._release_advisor()
         self._set(State.STOPPED, "user stop")
 
     def emergency_stop(self) -> None:
         self._stop = True
+        self._release_advisor()
         self._set(State.STOPPED, "EMERGENCY STOP")
+
+    def _release_advisor(self) -> None:
+        """Idempotent: a stop path must not depend on the advisor's thread state.
+
+        The advisor thread holds no device handle and sends nothing, so cancelling
+        it is always safe; `wait=False` keeps the emergency path immediate.
+        """
+        shutdown = getattr(self.decision_engine, "shutdown", None)
+        if callable(shutdown):
+            shutdown(wait=False)
 
     def _record(self, stage: str, started_ns: int) -> None:
         """Record one pipeline stage from a `perf_counter_ns` start; a no-op otherwise.
@@ -493,14 +510,51 @@ class CookingAgent:
         deadlines = self._deadline_hints()
         action = self.scheduler.decide(self.observation, deadlines, self.round_remaining())
         if self.decision_engine is not None:
-            action = self.decision_engine.arbitrate(self.observation, action,
-                                                    session_remaining=self.session_remaining())
-            if getattr(self.decision_engine, "last_source", "") == "jev":
-                self.metrics["jev_calls"] += 1
-            elif getattr(self.decision_engine, "last_source", "") == "fallback":
-                self.metrics["jev_fallbacks"] += 1
+            action = self._arbitrate(action)
         if action.type in {"WAIT", "REOBSERVE"}:
             self.log("decide", {"action": action.as_dict()})
+        return action
+
+    def _arbitrate(self, action: Action) -> Action:
+        """Let the advisor refine the deterministic action without stalling a tick.
+
+        The advisor is consulted in the background; its answer is applied only
+        when it still describes this frame (see `DecisionEngine.poll_advice`).
+        A missed answer costs nothing — the deterministic action is already the
+        authority. Measured blocking cost that this avoids: p50 1.467 s per call
+        (22 calls, 1 live round), during which no frame is captured.
+        """
+        engine = self.decision_engine
+        assert engine is not None
+        assert self.observation is not None
+        if not self.nonblocking_advisor:
+            action = engine.arbitrate(self.observation, action,
+                                      session_remaining=self.session_remaining())
+            source = getattr(engine, "last_source", "")
+            if source == "jev":
+                self.metrics["jev_calls"] += 1
+            elif source == "fallback":
+                self.metrics["jev_fallbacks"] += 1
+            return action
+
+        advised = engine.poll_advice(self.observation, action)
+        if advised is not None:
+            self.metrics["jev_calls"] += 1
+            self.log("jev", dict(engine.last_trace.as_dict(),
+                                 advisor=engine.advisor_metrics()))
+            return advised
+        source = getattr(engine, "last_source", "")
+        if source == "fallback":
+            self.metrics["jev_fallbacks"] += 1
+            self.metrics["jev_stale"] += 1
+            self.log("jev_skipped", dict(engine.last_trace.as_dict()))
+        elif source == "stale":
+            self.metrics["jev_stale"] += 1
+            self.log("jev_skipped", dict(engine.last_trace.as_dict()))
+        # Ask for advice for the *next* tick while this one proceeds with the
+        # deterministic answer. Only dispatched when nothing is already in flight.
+        engine.request_advice(self.observation, action,
+                              session_remaining=self.session_remaining())
         return action
 
     def _log_ready_sources(self) -> dict[str, list[list[int]]]:

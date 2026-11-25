@@ -12,6 +12,8 @@ answer) we silently keep the deterministic action and mark the source as
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,7 +39,41 @@ class DecisionTrace:
         }
 
 
+@dataclass
+class _PendingAdvisor:
+    """One in-flight advisor request and the observation it was asked about."""
+
+    digest: str
+    frame_index: int
+    candidate_ids: tuple[str, ...]
+    started: float
+    future: Any
+
+
 class DecisionEngine:
+    """Deterministic scheduler first, optional advisor arbitration.
+
+    Two arbitration modes, and the difference is measured, not stylistic:
+
+    * **blocking** (`arbitrate`) — the caller waits for the model. This was the
+      only path; a live round measured 22 calls at p50 1.467 s / max 1.719 s,
+      i.e. ~28 s of a ~120 s round spent inside an HTTP wait with no capture
+      happening and customer deadlines draining unobserved.
+    * **non-blocking** (`request_advice` / `poll_advice`) — the gameplay loop
+      never waits. A request is dispatched only when the loop is about to do
+      something cheap or nothing at all, at most one request is in flight, and
+      the answer is adopted only if it still describes the *same frame* and its
+      candidate set is still offered by the current decision. An answer about a
+      screen the agent has since left is discarded, never applied.
+
+    The deterministic action is authoritative in both modes: advice can only
+    pick a different candidate from that same decision, never invent one.
+    """
+
+    #: How long an answer stays admissible. Longer than one tick and shorter
+    #: than a customer's patience; a stale answer is worse than no answer.
+    DEFAULT_ADVICE_MAX_AGE_SECONDS = 2.5
+
     def __init__(self, client: JevClient | None = None, config: dict[str, Any] | None = None,
                  recipes: Any | None = None):
         self.client = client
@@ -46,8 +82,21 @@ class DecisionEngine:
         self.last_source = "deterministic"
         self.last_trace = DecisionTrace()
         self.traces: list[dict[str, Any]] = []
+        # Non-blocking advisor bookkeeping. Bounded to one entry by construction.
+        self._pending: _PendingAdvisor | None = None
+        self.advice_max_age_seconds = float(
+            self.config.get("advice_max_age_seconds", self.DEFAULT_ADVICE_MAX_AGE_SECONDS))
+        self.advice_adopted = 0
+        self.advice_rejected_stale = 0
+        self.advice_rejected_unoffered = 0
+        self.advice_rejected_inflight = 0
+        self._executor: ThreadPoolExecutor | None = None
+        #: Candidate map and ambiguity of the in-flight request, kept alongside it
+        #: so a late answer can be judged against the candidates that produced it.
+        self._pending_by_id: dict[str, dict[str, Any]] = {}
+        self._pending_ambiguity = ""
 
-    # -------------------------------------------------------------- public
+    # ------------------------------------------------------------- blocking
     def arbitrate(self, observation, deterministic: Action,
                   session_remaining: float | None = None) -> Action:
         self.last_source = "deterministic"
@@ -101,6 +150,162 @@ class DecisionEngine:
         if len(self.traces) > 100:
             self.traces = self.traces[-50:]
         return action
+
+    # --------------------------------------------------------- non-blocking
+    def _advisor(self) -> ThreadPoolExecutor:
+        """One worker thread, created lazily.
+
+        One is correct: at most one request may be in flight (`_pending`), which
+        is what bounds both the network cost and the memory of queued answers.
+        """
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1,
+                                                thread_name_prefix="jev-advisor")
+        return self._executor
+
+    def advisor_available(self) -> bool:
+        client = self.client
+        return client is not None and bool(getattr(client.config, "enabled", False))
+
+    def request_advice(self, observation, deterministic: Action,
+                       session_remaining: float | None = None) -> bool:
+        """Start one advisor request in the background, without waiting.
+
+        Returns True when a request was dispatched. Refuses (returning False, with
+        no side effect) when the advisor is disabled, when the decision is not
+        ambiguous — the deterministic answer is then already the only one worth
+        computing — or when a request is still in flight.
+        """
+        if not self.advisor_available():
+            return False
+        if self._pending is not None:
+            if not self._pending.future.done():
+                self.advice_rejected_inflight += 1
+                return False
+            self._pending = None
+        ambiguity = self._ambiguity_of(observation, deterministic)
+        if ambiguity is None:
+            return False
+        candidates = [c for c in self._candidates(observation, deterministic, ambiguity)
+                      if str(c.get("action")) in ALLOWED_ACTIONS]
+        if len(candidates) < 2:
+            return False
+        frame_index = int(getattr(observation, "frame_index", 0) or 0)
+        state = state_for_jev(observation, session_remaining)
+        question = build_question(observation, ambiguity, candidates)
+        # The id -> action map and the payload are both built here, so the answer
+        # is bound to the candidate set that produced it.
+        by_id = {o["id"]: c for c, o in zip(candidates, question["candidates"])}
+        assert self.client is not None
+        client = self.client
+        digest = client._digest(state, question)
+
+        def _call() -> tuple[Any, str]:
+            try:
+                return client.decide(state, question), ""
+            except JevError as exc:  # noqa: BLE001 - fallback is the contract
+                return None, str(exc)
+            except Exception as exc:  # noqa: BLE001 - never kill the worker grid
+                return None, f"advisor transport failure: {exc}"
+
+        self._pending = _PendingAdvisor(
+            digest=digest,
+            frame_index=frame_index,
+            candidate_ids=tuple(by_id),
+            started=time.monotonic(),
+            future=self._advisor().submit(_call),
+        )
+        self._pending_by_id = by_id
+        self._pending_ambiguity = ambiguity
+        return True
+
+    def poll_advice(self, observation, deterministic: Action) -> Action | None:
+        """Collect a finished advisor answer, or None if there is nothing usable.
+
+        An answer is adopted only when **all** of these still hold:
+
+        * it belongs to the frame currently being decided (same `frame_index`),
+        * it is younger than `advice_max_age_seconds`,
+        * the id it names is still one of the candidates the deterministic step
+          offers right now — a re-plan can drop a station or a customer,
+        * the resulting action is an allowed, executable candidate.
+
+        Anything else is counted and discarded; the caller keeps its
+        deterministic action. Never returns an action built from stale state.
+        """
+        pending = self._pending
+        if pending is None or not pending.future.done():
+            return None
+        self._pending = None
+        response, error = pending.future.result()
+        age = time.monotonic() - pending.started
+        by_id = self._pending_by_id
+        ambiguity = self._pending_ambiguity
+        current_frame = int(getattr(observation, "frame_index", 0) or 0)
+        if response is None:
+            self.last_source = "fallback"
+            self.last_trace = DecisionTrace(source="fallback", ambiguity=ambiguity,
+                                            fallback_reason=error or "advisor failed")
+            self._append_trace()
+            return None
+        if current_frame != pending.frame_index or age > self.advice_max_age_seconds:
+            self.advice_rejected_stale += 1
+            self.last_source = "stale"
+            self.last_trace = DecisionTrace(
+                source="stale", ambiguity=ambiguity,
+                fallback_reason=(f"answer for frame {pending.frame_index} at age "
+                                 f"{age:.2f}s, deciding frame {current_frame}"))
+            self._append_trace()
+            return None
+        still_offered = {o["id"] for o in self._candidates(observation, deterministic, ambiguity)}
+        if response.choice not in still_offered or response.choice not in by_id:
+            self.advice_rejected_unoffered += 1
+            self.last_source = "stale"
+            self.last_trace = DecisionTrace(
+                source="stale", ambiguity=ambiguity,
+                fallback_reason=f"choice {response.choice!r} no longer offered")
+            self._append_trace()
+            return None
+        chosen = dict(by_id[response.choice])
+        action = self._action_from_candidate(chosen)
+        if action is None:
+            self.advice_rejected_unoffered += 1
+            self.last_source = "fallback"
+            self.last_trace = DecisionTrace(source="fallback", ambiguity=ambiguity,
+                                            fallback_reason="candidate not executable")
+            self._append_trace()
+            return None
+        self.advice_adopted += 1
+        self.last_source = "jev"
+        self.last_trace = DecisionTrace(source="jev", ambiguity=ambiguity,
+                                        jev=response.as_dict(), candidates=[])
+        self._append_trace()
+        return action
+
+    def _append_trace(self) -> None:
+        self.traces.append(self.last_trace.as_dict())
+        if len(self.traces) > 100:
+            self.traces = self.traces[-50:]
+
+    def advisor_metrics(self) -> dict[str, Any]:
+        return {
+            "adopted": self.advice_adopted,
+            "rejected_stale": self.advice_rejected_stale,
+            "rejected_unoffered": self.advice_rejected_unoffered,
+            "rejected_inflight": self.advice_rejected_inflight,
+            "in_flight": 1 if (self._pending is not None
+                               and not self._pending.future.done()) else 0,
+            "cache_hits": int(getattr(self.client, "cache_hits", 0)),
+            "cache_evictions": int(getattr(self.client, "cache_evictions", 0)),
+        }
+
+    def shutdown(self, wait: bool = False) -> None:
+        """Idempotent: safe to call from a stop path, a test, or twice."""
+        executor = self._executor
+        self._executor = None
+        self._pending = None
+        if executor is not None:
+            executor.shutdown(wait=wait, cancel_futures=True)
 
     # ------------------------------------------------------------- helpers
     def _compatible_cook_choices(self, observation) -> list[tuple[Any, str, Any]]:
