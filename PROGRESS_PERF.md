@@ -737,3 +737,120 @@ trim touches either stage.
 Limitation, unchanged from F1: one device, one game build. Held out by session,
 not by device or game build. If a future HUD draws at a different badge size, the
 `0.75`-only templates would need re-deriving — which is what the tool is for.
+
+Reproducibility, re-run twice on the committed tree: `--per-template` prints the
+same derived policy and `151/0` + `73/0` both times. `benchmark_capture.py
+--frames assets/fixtures/real --iterations 3` reports `order_detect` p50 26.2 /
+27.3 ms across runs (host noise band ~±1 ms); the baseline on the same command
+was 44.8 ms.
+
+---
+
+# FREEZE — performance-optimised candidate for device acceptance
+
+Committed as **`3c82769`** — `perf(vision): eliminate redundant per-template order
+scale matching` — one focused commit on top of `eabdb2d`, 10 files, worktree
+clean, **not pushed** (`origin/main` is still `eabdb2d`, local is 1 ahead).
+
+No further speculative optimisation cycles are started from this point. The
+implementation is frozen as the candidate for real-device acceptance testing.
+
+## Accumulated improvements, all measured
+
+| # | Change | Metric | Before | After | Status |
+| - | ------ | ------ | ------ | ----- | ------ |
+| F1 | order scales 5 -> 2 (`[0.75,0.9]`) | `detect()` p50 | 111.67 ms | 46.35 ms | committed |
+| F2 | advisor off the gameplay loop | round blocked on HTTP | 28 s / 120 s round | 0 s | committed |
+| F2b | semantic advisor admission | useful answers | 1.3 % | 92.3 % | committed |
+| F3 | JEV cache bounded | retention | unbounded dict | TTL + 128 cap | committed |
+| F5 | product sweep skipped when empty | per tick | 0.33 ms | 0 ms | committed |
+| F8 | `AdbController._actions` bounded | retention | unbounded | 500 deque | committed |
+| F9 | journal fsync only on `intent` | per round | 126.2 ms | 41.8 ms | committed |
+| F10 | OpenCV pinned to 1 thread | CPU per detect | 51.25 ms | 46.04 ms | committed |
+| F14 | removed surplus frame copy | per frame | 0.557 ms | 0 ms | committed |
+| **F17** | **per-template order scales** | **`detect()` p50** | **43.06 ms** | **24.14 ms** | **committed** |
+| **F17** | | `matchTemplate` / observation | **14** | **8** | **committed** |
+
+F17 supersedes F1's shape: F1 removed 3 dead scales per template, F17 removed the
+remaining dead scale on 6 of 7 templates. Combined, the order strip went from 35
+`matchTemplate` calls per observation to 8 (−77 %), and `detect()` from 111.67 ms
+to 24.14 ms p50 (−78.4 %) on real frames.
+
+## Measured and rejected — kept so they are not retried
+
+| # | Experiment | Why rejected |
+| - | ---------- | ------------ |
+| F4 | kitchen detector at native resolution | 2.74 ms = 5.7 % of `detect()`; not repaid |
+| F6 | `argsort` -> `argpartition` | post-processing is 0.9 % of `detect()`; nothing to win |
+| F7 | `cv2.absdiff` for pixel diff | 16 % of one helper = ~0.9 % of `detect()`; not adopted |
+| F11 | shared full-frame grey conversion | 0.360 ms shared vs 0.139 ms per-region; a regression |
+| F12 | specialised verify-only path | 10 % upper bound on the most safety-sensitive path |
+| F13 | startup imports | 334 ms is the fixed cost of being an OpenCV program |
+| F15 | repeated detect per tick | already 96.2 % `after_frame`; nothing to fix |
+| F16 | observation serialisation | 0.038 ms, no `json.dumps` on that path |
+| F18 | `argwhere` -> `flatnonzero` in NMS | identical output, but −1.2 % p50 / **+3 % p95** end-to-end; reverted |
+| F19 | `TM_CCORR_NORMED` | **2x slower** and 112 false positives vs 24 |
+| F20 | shrink the orders ROI | already 92-96 % occupied by real detections |
+| — | SQLite WAL as primary telemetry | 1.7x slower enqueue; a 400-event round costs 6.6 ms of 120 s (0.005 %) |
+
+Measurement corrections recorded so they are not repeated:
+
+1. F7's first probe reported a max error of 77.97 and looked like a correctness
+   bug; `cv2.absdiff` output is bit-identical, `cv2.mean` disagrees with
+   `numpy.mean`. The "bug" was the reduction, not the diff.
+2. F9's 12/12 SIGKILL trials were not evidence of power-loss safety — SIGKILL
+   preserves the page cache. Replaced by `tests/test_journal_power_loss.py`.
+3. F17's first `--per-template` run reported 10 held-out frames of drift because
+   it compared raw `detect_any` hits. At the consumer contract (`_dedupe` +
+   `_dedupe_same_food`) the pipeline is identical. Comparing the wrong level is
+   how a non-regression looks like a regression.
+4. The `597 / 592` test-count discrepancy in earlier reports was three different
+   trees quoted side by side, not lost tests; the reproducible comparison is
+   clean-vs-clean `677 -> 737`.
+
+## Remaining measured bottlenecks
+
+Ranked by measured cost on the current tree. Nothing here is speculative.
+
+| Rank | Bottleneck | Measured | Why not addressed |
+| ---- | ---------- | -------- | ----------------- |
+| 1 | `capture_to_decision` on `adb_raw` | p50 874 ms, p95 1001 ms (2026-11-23) | Device-side capture cost; needs a live device to re-measure |
+| 1 | `capture_to_decision` on `scrcpy` | p50 163 ms, p95 244 ms | 173 % of one core; already the faster provider, not yet accepted on device |
+| 2 | `decode_png` (offline harness only) | 51.9 ms p50 | Not on the live path — the streaming backend never decodes PNG |
+| 3 | kitchen detector | 2.72 ms p50 | F4: 5.7 % of what remains; rejected |
+| 4 | PNG encode when a recorder wants bytes | 124.9 ms p50 | Lazy `as_png()`, cached; only paid if a recorder asks |
+| 5 | tick period | p50 808 ms, mean 994 ms | Dominated by capture latency above, not by compute |
+
+Compute inside the agent is no longer the limiting factor: `detect()` is 24 ms
+against a 808 ms median tick. The remaining latency is capture, which is a device
+and transport property.
+
+## What is still NOT MEASURED (the acceptance gap)
+
+- **Any live-device figure.** `adb devices` was empty all session. Procedure:
+  `docs/performance/device-validation-checklist.md`, status NOT EXECUTED. Every
+  number above is host-side or offline.
+- **Serve precision / recall.** 52 work items prepared, **0 labels written**. A
+  human must judge the frames; the validator refuses `annotator: agent`.
+- **Advisor effectiveness vs the scheduler.** Adoption is measured and correct
+  (98.6 % on live tick periods), but whether the advisor's pick is *better* needs
+  annotated rounds.
+- **Cross-device generalisation** of the scale policy: held out by capture
+  session, not by device or game build.
+- **CPU / RSS / fd / thread stability on hardware.** Offline soak shows
+  +0.3 MiB / 200 rounds, +0 fds, +0 threads, +0 children. Unverified on device.
+
+## Verdict
+
+**CONDITIONAL GO.** The implementation is frozen and ready for real-device
+acceptance testing; it is not accepted as validated. Correctness and safety gates
+are green offline (817 passed, 29 skipped, 0 warnings; journal preflight, safety
+guards, dry-run defaults and `kill_enabled=False` all unchanged and tested), and
+the performance claims above are measured with a reproducibility command each.
+No live-device performance, serve-accuracy, or hardware-stability claim is made.
+
+The six remaining acceptance items, in order, are: passive real-device
+benchmarks; end-to-end gameplay latency; CPU and memory stability on hardware;
+human-annotated serve accuracy; advisor effectiveness against deterministic
+scheduling; and one explicitly authorised bounded gameplay round. Nothing that
+spends a ticket runs without a fresh, separate authorisation in that session.
