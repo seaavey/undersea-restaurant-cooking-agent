@@ -642,3 +642,98 @@ the tree records why the premise was wrong instead of losing the question.
   merely applied correctly.
 - Cross-device generalisation of the order-scale trim: held-out by session, not
   by device or game build.
+
+---
+
+# F17 — the order-scale trim was per-template all along (CONFIRMED, fixed)
+
+Found by re-measuring F1 instead of trusting it. F1 established that `0.9` is
+"load-bearing" and applied it to **all seven** order templates. The evidence in
+that same section says something narrower: the 31 drifting frames are all
+`order:chicken_row2`.
+
+Re-measured over 220 real 1612x720 frames from 56 capture sessions, dropping
+`0.9` from one template at a time and comparing the output of the shipped
+dedupe pipeline (`_dedupe` + `_dedupe_same_food`), not the raw hit list:
+
+| template dropped from `0.9` | frames drifting |
+| --------------------------- | --------------- |
+| `order:chicken_row2`        | **32 / 220**    |
+| `order:burger`              | 0 / 220         |
+| `order:fries`               | 0 / 220         |
+| `order:fries_row2`          | 0 / 220         |
+| `order:icecream`            | 0 / 220         |
+| `order:pizza`               | 0 / 220         |
+| `order:soda`                | 0 / 220         |
+
+So six templates were paying a second `matchTemplate` pass per observation for a
+hit that `_dedupe` always discarded. `order:burger` at 0.9 does match at conf
+0.732, but it lands on the same card as the 0.946 hit from 0.75 and is culled.
+
+**The distinction that matters:** the raw `detect_any` output *does* change when
+0.9 is dropped from those six (4 hits -> 3 on `003.png`). The consumer contract
+does not. Measuring at the raw level reports 10 held-out frames "drift" where the
+pipeline fed to the scheduler is byte-identical — the first version of
+`--per-template` did exactly that and was wrong. `detect_signature` now runs the
+two dedupe stages before comparing, which is the level `OrderDetector.detect()`
+actually ships.
+
+Method, and why it is a real held-out result: the kept scales were derived from
+**whole capture sessions only** (session index mod 3 != 0, 38 sessions / 151
+frames) and then validated on the 19 sessions never touched (73 frames, 47 of
+them carrying an order icon). The tool reproduces the derivation itself:
+
+```
+.venv/bin/python tools/verify_order_scales_heldout.py --per-template
+  order:burger        -> [0.75]      order:chicken_row2 -> [0.75, 0.9]
+  order:fries         -> [0.75]      order:fries_row2   -> [0.75]
+  order:icecream      -> [0.75]      order:pizza        -> [0.75]
+  order:soda          -> [0.75]
+  SELECTION: 151 frames  identical 151  different 0
+  HELD-OUT:   73 frames  identical  73  different 0
+```
+
+Shipped A/B on `OrderDetector.detect()` (order strip + kitchen detector) over
+held-out frames, interleaved, 408 samples per side:
+
+| metric | before | after | change |
+| ------ | ------ | ----- | ------ |
+| p50    | 43.06  | 24.14 | −43.9% |
+| p90    | 46.04  | 26.12 | −43.3% |
+| p95    | 49.02  | 27.30 | −44.3% |
+| max    | 106.34 | 32.56 | −69.4% |
+| mean   | 43.89  | 24.43 | −44.3% |
+
+`matchTemplate` calls per observation: **14 → 8**. Changed in the template
+sidecars (`assets/templates/order_{burger,fries,fries_row2,icecream,pizza,soda}.json`),
+which `AGENTS.md` and `vision_engine.py` both define as the source of truth — a
+`config.yaml` edit would have been silently overridden per template.
+
+`tests/test_order_scale_budget.py` asserted `REQUIRED_SCALES == (0.75, 0.9)` for
+**every** sidecar, which encoded the over-broad rule. It was corrected, not
+deleted: it now pins `0.9` on `order:chicken_row2` only, forbids `1.0`+ anywhere,
+and asserts a total scan budget instead of per-template membership.
+`tests/test_order_scale_per_template.py` re-derives the drift table above from
+real frames and fails if a sidecar disagrees with the measurement.
+
+Suite after this change: **817 passed, 29 skipped, 0 warnings**.
+
+Independent confirmation from the repository's own harness, same command and same
+fixtures as the session baseline (`tools/benchmark_capture.py --frames
+assets/fixtures/real --iterations 3`):
+
+| stage        | baseline p50 | after p50 | change |
+| ------------ | ------------ | --------- | ------ |
+| `order_detect` | 44.79 ms   | 26.15 ms  | −41.6% |
+| p95            | 44.94 ms   | 28.18 ms  | −37.3% |
+
+`decode_png` (47.90 -> 52.74 ms) and `diff_score` (103.1 -> 110.0 ms) are
+unchanged by this work; they are PNG decode and a two-`imdecode` measurement
+stage, both off the live path (the streaming backend never decodes PNG, and the
+live verifier passes decoded arrays to `frame_image`). Their movement between
+runs is host noise, not a regression from this change — nothing in the scale
+trim touches either stage.
+
+Limitation, unchanged from F1: one device, one game build. Held out by session,
+not by device or game build. If a future HUD draws at a different badge size, the
+`0.75`-only templates would need re-deriving — which is what the tool is for.

@@ -27,6 +27,21 @@ Protocol
    rather than only counts: the observation semantics (customer ids, dishes,
    quantities, boxes) must be identical, not just "the same number of hits".
 
+`--per-template` mode
+---------------------
+The default comparison applies one scale set to every template. That is the
+wrong shape for the shipped policy: dropping `0.9` from `order:chicken_row2`
+drifts 32 of 220 real frames, while dropping it from each of the other six
+drifts 0. A single global set therefore cannot express "keep `0.9` only where
+it earns its `matchTemplate` pass".
+
+With `--per-template`, the *dead* scales are derived from the selection split
+only — a scale is kept for a template iff it produced a detection that survived
+`_dedupe` + `_dedupe_same_food` somewhere in the selection half — and that
+derived policy is then validated on the held-out half. Nothing about the held-out
+split influences what is kept, so the reported agreement is a real held-out
+result rather than a reproduction of the fitting set.
+
 Exits non-zero if the held-out half shows any structural difference, so this can
 gate a claim.
 """
@@ -104,6 +119,27 @@ def detect_signature(hits) -> list[tuple]:
                   for h in hits)
 
 
+def _pipeline_signature(engine, img, names, roi) -> list[tuple]:
+    """What `OrderDetector.detect()` actually keeps, not the raw hit list.
+
+    The comparison must be at the level of the consumer contract. A scale that
+    only ever contributes a hit which `_dedupe` then throws away is *not*
+    load-bearing, even though it changes the raw `detect_any` output: the extra
+    hit is a duplicate of one already found at the scale that survives.
+
+    This matters concretely. `order:burger` at scale 0.9 produces a second,
+    lower-confidence box (conf ≈ 0.732 against 0.946 at 0.75) on the same card,
+    which `_dedupe(center_frac=0.45)` removes. Comparing raw hits therefore
+    reports drift on frames where the shipped pipeline is byte-identical.
+    """
+    from core.order_detector import _dedupe, _dedupe_same_food
+
+    hits = engine.detect_any(img, names, region=roi)
+    hits = _dedupe(hits, center_frac=0.45)
+    hits = _dedupe_same_food(hits, max_dx=16, max_dy=24, max_dy_frac=0.60)
+    return detect_signature(hits)
+
+
 def compare(library, engine, frames, names, roi, baseline, candidate) -> dict:
     """Compare two scale sets on one group of frames, structurally.
 
@@ -115,10 +151,69 @@ def compare(library, engine, frames, names, roi, baseline, candidate) -> dict:
     for path, img in frames:
         for name in names:
             library.templates[name].scales = baseline
-        want = detect_signature(engine.detect_any(img, names, region=roi))
+        want = _pipeline_signature(engine, img, names, roi)
         for name in names:
             library.templates[name].scales = candidate
-        got = detect_signature(engine.detect_any(img, names, region=roi))
+        got = _pipeline_signature(engine, img, names, roi)
+        if want:
+            with_icons += 1
+        if want == got:
+            identical += 1
+        else:
+            different += 1
+            if len(examples) < 5:
+                only_want = [w for w in want if w not in got]
+                only_got = [g for g in got if g not in want]
+                examples.append(
+                    f"{path.relative_to(ROOT)}: baseline-only={only_want} candidate-only={only_got}")
+    return {"frames": len(frames), "with_icons": with_icons,
+            "identical": identical, "different": different, "examples": examples}
+
+
+def derive_live_scales(library, engine, frames, names, roi,
+                       baseline=DEFAULT_BASELINE) -> dict[str, tuple[float, ...]]:
+    """Per-template scales that actually earn their `matchTemplate` pass.
+
+    A scale is kept for a template iff, somewhere in this frame group, it
+    produced a detection that survived both dedupe stages. Both stages are
+    imported rather than reimplemented: the question is what the *shipped*
+    pipeline does with the hit, not what a local approximation thinks it should.
+
+    A template with no surviving hit keeps its smallest scale so the caller still
+    gets a template-shaped entry; that is a scope choice, not a detection claim.
+    """
+    from core.order_detector import _dedupe, _dedupe_same_food
+
+    alive: dict[tuple[str, float], int] = defaultdict(int)
+    for _path, img in frames:
+        for name in names:
+            library.templates[name].scales = baseline
+        hits = engine.detect_any(img, names, region=roi)
+        hits = _dedupe(hits, center_frac=0.45)
+        hits = _dedupe_same_food(hits, max_dx=16, max_dy=24, max_dy_frac=0.60)
+        for hit in hits:
+            scale = hit.extra.get("scale")
+            if scale is not None:
+                alive[(hit.label, float(scale))] += 1
+    derived: dict[str, tuple[float, ...]] = {}
+    for name in names:
+        keep = tuple(s for s in baseline if alive[(name, float(s))] > 0)
+        derived[name] = keep or (min(baseline),)
+    return derived
+
+
+def compare_per_template(library, engine, frames, names, roi, baseline,
+                         policy: dict[str, tuple[float, ...]]) -> dict:
+    """Like `compare`, but the candidate is a per-template scale map."""
+    identical = different = with_icons = 0
+    examples: list[str] = []
+    for path, img in frames:
+        for name in names:
+            library.templates[name].scales = baseline
+        want = _pipeline_signature(engine, img, names, roi)
+        for name in names:
+            library.templates[name].scales = policy[name]
+        got = _pipeline_signature(engine, img, names, roi)
         if want:
             with_icons += 1
         if want == got:
@@ -141,6 +236,9 @@ def main() -> int:
                         help="session index %% N == 0 is held out (default 3)")
     parser.add_argument("--candidate", default="0.75,0.9",
                         help="candidate scales, comma separated")
+    parser.add_argument("--per-template", action="store_true",
+                        help="derive per-template scales on the selection split, "
+                             "then validate them on the held-out split")
     args = parser.parse_args()
 
     candidate = tuple(float(v) for v in args.candidate.split(",") if v.strip())
@@ -168,20 +266,43 @@ def main() -> int:
     print(f"sessions: {len(by_session)} total -> {len(train)} selection, {len(held)} held out")
     print(f"          (split by session, modulo {args.holdout_modulo}; frames never cross)")
     print(f"baseline scales: {list(DEFAULT_BASELINE)}")
-    print(f"candidate scales: {list(candidate)}")
 
-    results = {}
-    for label, sessions in (("SELECTION", train), ("HELD-OUT", held)):
-        frames = [f for s in sessions for f in by_session[s]]
-        res = compare(library, engine, frames, names, roi, DEFAULT_BASELINE, candidate)
-        results[label] = res
-        print(f"\n{label}: {res['frames']} frames from {len(sessions)} sessions, "
-              f"{res['with_icons']} contain an order icon")
-        print(f"          identical {res['identical']}  different {res['different']}")
-        for line in res["examples"]:
-            print(f"          DIFF {line}")
+    if args.per_template:
+        train_frames = [f for s in train for f in by_session[s]]
+        policy = derive_live_scales(library, engine, train_frames, names, roi)
+        print("per-template scales derived from the SELECTION split only:")
+        for name in names:
+            print(f"  {name:24s} -> {list(policy[name])}")
+        derived_calls = sum(len(policy[n]) for n in names)
+        baseline_calls = len(names) * len(DEFAULT_BASELINE)
+        print(f"matchTemplate calls per observation: baseline {baseline_calls} -> {derived_calls}")
 
-    held_res = results["HELD-OUT"]
+        results = {}
+        for label, sessions in (("SELECTION", train), ("HELD-OUT", held)):
+            frames = [f for s in sessions for f in by_session[s]]
+            res = compare_per_template(library, engine, frames, names, roi,
+                                       DEFAULT_BASELINE, policy)
+            results[label] = res
+            print(f"\n{label}: {res['frames']} frames from {len(sessions)} sessions, "
+                  f"{res['with_icons']} contain an order icon")
+            print(f"          identical {res['identical']}  different {res['different']}")
+            for line in res["examples"]:
+                print(f"          DIFF {line}")
+        held_res = results["HELD-OUT"]
+    else:
+        print(f"candidate scales: {list(candidate)}")
+        results = {}
+        for label, sessions in (("SELECTION", train), ("HELD-OUT", held)):
+            frames = [f for s in sessions for f in by_session[s]]
+            res = compare(library, engine, frames, names, roi, DEFAULT_BASELINE, candidate)
+            results[label] = res
+            print(f"\n{label}: {res['frames']} frames from {len(sessions)} sessions, "
+                  f"{res['with_icons']} contain an order icon")
+            print(f"          identical {res['identical']}  different {res['different']}")
+            for line in res["examples"]:
+                print(f"          DIFF {line}")
+        held_res = results["HELD-OUT"]
+
     print("\nverdict")
     if held_res["different"] == 0:
         print(f"  the candidate reproduces the baseline on {held_res['frames']} HELD-OUT frames")
