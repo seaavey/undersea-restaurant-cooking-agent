@@ -1,10 +1,17 @@
+# Version pins below are the ones the full offline suite and the device
+# measurements in docs/ were validated against. Raise them deliberately: bump a
+# pin only after re-running the suite (and, for capture/vision, a device check).
+
 # Core runtime
-opencv-python-headless>=4.9,<6
-numpy>=1.26
-PyYAML>=6.0
+opencv-python-headless==5.1.0.95
+numpy==2.5.5
+PyYAML==6.0.4
 
 # Tests only
-pytest>=8.0
+pytest==9.2.0
+
+# Dev tooling (lint): .venv/bin/pip install ruff
+# ruff
 
 # Optional
 #   requests     – not required, the Jev client uses urllib
