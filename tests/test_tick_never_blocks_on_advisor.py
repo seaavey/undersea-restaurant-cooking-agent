@@ -14,7 +14,6 @@ from __future__ import annotations
 import threading
 import time
 
-import pytest
 
 from core.action_executor import ExecutionResult
 from core.cooking_scheduler import Action, Planner, Scheduler

@@ -25,7 +25,6 @@ finished round does not leave a permanent blocker.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from core.action_journal import IRREVERSIBLE, ActionJournal
 from core.game_navigator import GameNavigator, Signal

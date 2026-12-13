@@ -23,8 +23,7 @@ import json
 
 import pytest
 
-from core.serve_annotation import (LABELS, MIN_SAMPLE_FOR_RATE, Annotation,  # noqa: E402
-                                   AnnotationError, accuracy_report, compare, load,
+from core.serve_annotation import (LABELS, MIN_SAMPLE_FOR_RATE, AnnotationError, accuracy_report, compare, load,
                                    save, validate)
 
 

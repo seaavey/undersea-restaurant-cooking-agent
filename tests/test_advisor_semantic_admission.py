@@ -25,7 +25,7 @@ import pytest
 
 from core.cooking_scheduler import Action
 from core.decision_engine import DecisionEngine
-from core.jev_client import JevClient, JevConfig, JevResponse
+from core.jev_client import JevClient, JevConfig
 from core.order_detector import GameObservation, OrderItem, OrderSlot, StationSlot
 from core.types import Box, Point
 

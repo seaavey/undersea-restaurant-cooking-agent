@@ -32,10 +32,8 @@ about the remains. That is stricter than SIGKILL and it does not need root.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
-import pytest
 
 from core.action_journal import ActionJournal, outcome_of
 

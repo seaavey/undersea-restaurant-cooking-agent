@@ -1,6 +1,6 @@
 """Real-device geometry: the stream is NOT the calibrated pixel grid.
 
-Measured on the itel P661N (Android 13, 1612x720 display): the device's
+Measured on the reference Android device (Android 13, 1612x720 display): the device's
 MediaCodec encoder aligns the surface width to a multiple of 16, so scrcpy
 delivers **1600x720**, not 1612x720, at every `--max-size` (1600, 1612, 2048) and
 with no `--max-size` at all:
@@ -21,7 +21,6 @@ The fix has two halves, and both need coverage:
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 
 from core.geometry import CoordinateError, FrameMapper

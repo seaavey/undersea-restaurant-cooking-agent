@@ -8,10 +8,10 @@ in the benchmark report.
 
 from __future__ import annotations
 
-from core.cooking_scheduler import Action, Planner, Scheduler
+from core.cooking_scheduler import Planner, Scheduler
 from core.latency import LatencyRecorder
 from core.recipe_engine import RecipeBook
-from core.state_machine import CookingAgent, State
+from core.state_machine import CookingAgent
 from core.types import Box, Point
 from core.order_detector import GameObservation, OrderItem, OrderSlot
 

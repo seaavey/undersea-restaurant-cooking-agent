@@ -21,7 +21,6 @@ import numpy as np
 from core.action_executor import ActionExecutor
 from core.cooking_scheduler import Action
 from core.layout_profile import LayoutProfile
-from core.types import Point
 
 
 class _Controller:

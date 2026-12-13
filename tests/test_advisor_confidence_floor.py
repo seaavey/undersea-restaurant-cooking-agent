@@ -18,7 +18,6 @@ remaining gap is recorded rather than papered over.
 
 from __future__ import annotations
 
-import pytest
 
 from core.cooking_scheduler import Action
 from core.decision_engine import DecisionEngine

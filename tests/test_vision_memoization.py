@@ -15,8 +15,6 @@ crop offset would still produce plausible-looking hits.
 
 from __future__ import annotations
 
-import numpy as np
-import pytest
 
 from core.types import Box
 from core.vision_engine import VisionEngine

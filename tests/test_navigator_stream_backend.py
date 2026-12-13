@@ -18,10 +18,8 @@ coordinate is 6-12 px off, and a small control near an edge can miss.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
-from core.game_navigator import GameNavigator, Signal, LOBBY
-from core.types import FrameRecord
+from core.game_navigator import GameNavigator, Signal
 
 
 class _StreamFrame:
@@ -167,7 +165,6 @@ def test_after_tap_diff_compares_pixels_not_empty_png_bytes(monkeypatch):
     spends a ticket and abandons the round. This drives the real method.
     """
     import core.game_navigator as module
-    from core.types import Point
 
     frame = _StreamFrame()
     after = _StreamFrame()

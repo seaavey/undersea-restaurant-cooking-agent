@@ -22,7 +22,7 @@ import numpy as np
 from core.action_executor import ActionExecutor, ExecutionResult
 from core.cooking_scheduler import Action, Planner, Scheduler, WorldState
 from core.layout_profile import LayoutProfile
-from core.order_detector import GameObservation, OrderItem, OrderSlot, StationSlot
+from core.order_detector import GameObservation, OrderItem, OrderSlot
 from core.recipe_engine import Recipe, RecipeBook, Step
 from core.screen_capture import encode_png
 from core.state_machine import CookingAgent
@@ -183,7 +183,7 @@ def frames_with_patch(box: tuple[int, int, int, int]) -> tuple[FrameRecord, Fram
 
 
 def executor(ctrl, capture, **overrides) -> ActionExecutor:
-    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml")
+    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "reference_1612x720.yaml")
     cfg = {"serve_gesture": "drag", "drag_duration_ms": 280,
            "action_settle_seconds": 0.0, "dry_run": False}
     cfg.update(overrides)

@@ -125,7 +125,7 @@ def test_the_static_flag_does_not_mutate_the_published_frame():
     """The frame a consumer already holds must not change under it."""
     cap = capture(fps_mode="passthrough", startup_timeout=0.2)
     cap.start = lambda: None
-    seeded = _seed(cap)
+    _seed(cap)
     cap._last_sequence = cap.buffer.sequence
 
     cap.capture()
