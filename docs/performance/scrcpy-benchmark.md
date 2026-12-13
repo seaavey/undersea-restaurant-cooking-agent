@@ -240,7 +240,7 @@ are untouched.
 ## 7. Reproduction
 
 ```bash
-cd ~/Projects/mlbb-cooking-agent
+cd ~/Projects/undersea-restaurant-cooking-agent
 
 # 0. Environment / provider readiness (free, no device needed for most of it)
 .venv/bin/python main.py doctor          # includes info.capture: which providers are usable and why not

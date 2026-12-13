@@ -3,7 +3,7 @@
 ## Run the suite
 
 ```bash
-cd ~/Projects/mlbb-cooking-agent
+cd ~/Projects/undersea-restaurant-cooking-agent
 .venv/bin/python -m pytest tests/ -q
 # → 64 passed, 1 skipped
 ```

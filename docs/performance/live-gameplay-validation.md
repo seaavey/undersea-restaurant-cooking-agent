@@ -203,7 +203,7 @@ transform is unprovable. Confirmed live: frame (1385,647) → display (1395,647)
 ## 10. Reproduction
 
 ```bash
-cd ~/Projects/mlbb-cooking-agent
+cd ~/Projects/undersea-restaurant-cooking-agent
 .venv/bin/python -m pytest -q                       # 441 passed, 28 skipped
 
 # read-only first

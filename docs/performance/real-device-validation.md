@@ -277,7 +277,7 @@ transfer to gameplay readiness, and this document does not claim it does.
 ## H. Reproduction
 
 ```bash
-cd ~/Projects/mlbb-cooking-agent
+cd ~/Projects/undersea-restaurant-cooking-agent
 
 # Preflight (free)
 adb devices -l && adb shell wm size && scrcpy --version && ffmpeg -version

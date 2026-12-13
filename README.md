@@ -70,8 +70,8 @@ calibration.
 ## Installation
 
 ```bash
-git clone https://github.com/seaavey/mlbb-cooking-agent.git
-cd mlbb-cooking-agent
+git clone https://github.com/seaavey/undersea-restaurant-cooking-agent.git
+cd undersea-restaurant-cooking-agent
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```

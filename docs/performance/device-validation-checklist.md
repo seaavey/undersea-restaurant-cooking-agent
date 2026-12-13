@@ -15,7 +15,7 @@ geometry from ffmpeg's stderr, never from `wm size`.
 ## 0. Preconditions — all free
 
 ```bash
-cd ~/Projects/mlbb-cooking-agent
+cd ~/Projects/undersea-restaurant-cooking-agent
 adb devices -l                          # must name the device, not just "attached"
 .venv/bin/python main.py doctor         # capture.problems == [], usable == true
 .venv/bin/python -m pytest -q           # expect 746 passed, 29 skipped, 0 warnings

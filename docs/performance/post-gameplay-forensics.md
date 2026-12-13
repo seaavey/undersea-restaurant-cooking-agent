@@ -570,7 +570,7 @@ measurement of which ones each station needs.
 ## 14. Reproduction
 
 ```bash
-cd ~/Projects/mlbb-cooking-agent
+cd ~/Projects/undersea-restaurant-cooking-agent
 
 # the audit, offline, no ticket:
 .venv/bin/python -m pytest tests/test_round_clock_forensics.py \
