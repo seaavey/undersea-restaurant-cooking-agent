@@ -21,7 +21,6 @@ Usage: .venv/bin/python tools/probe_startup_ratelimit.py --serial <serial>
 from __future__ import annotations
 
 import argparse
-import statistics
 import sys
 import time
 from pathlib import Path

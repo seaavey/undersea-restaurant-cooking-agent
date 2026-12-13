@@ -10,14 +10,13 @@ the journal (129 writes/round measured earlier) and they stay non-durable.
 """
 from __future__ import annotations
 
-import os
 import statistics
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, "/home/seaavey/Projects/mlbb-cooking-agent")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from core.action_journal import ActionJournal  # noqa: E402
 
@@ -56,7 +55,7 @@ def main() -> int:
     # for a round-end confirm, the total is bounded well below one tick (808 ms).
     print(f"  worst realistic per-round cost (2 irreversible dispatches): "
           f"{2 * mulai:.1f} ms")
-    print(f"  one scheduler tick, for scale: 808 ms (p50, measured)")
+    print("  one scheduler tick, for scale: 808 ms (p50, measured)")
     print()
     if serve > 1.0:
         print(f"  WARNING: reversible dispatch records cost {serve:.3f} ms — they were")

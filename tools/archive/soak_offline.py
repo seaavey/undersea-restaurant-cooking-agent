@@ -16,7 +16,7 @@ Checks, all measured rather than assumed:
   * the journal file grows by exactly the records written, nothing else;
   * after closing everything, the descriptor count returns to the baseline.
 
-Run: .venv/bin/python tools/soak_offline.py --cycles 60
+Run: .venv/bin/python tools/archive/soak_offline.py --cycles 60
 Exit code 0 = every check passed.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import cv2  # noqa: E402

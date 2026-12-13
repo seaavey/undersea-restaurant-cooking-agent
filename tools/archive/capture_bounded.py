@@ -1,7 +1,7 @@
 """Capture a ticket-safe gameplay session: tap Mulai, work <= N seconds, kill.
 
-    python tools/capture_bounded.py --seconds 23 --out logs/capture/bounded
-    python tools/capture_bounded.py --seconds 23 --dry-run     # never taps
+    python tools/archive/capture_bounded.py --seconds 23 --out logs/capture/bounded
+    python tools/archive/capture_bounded.py --seconds 23 --dry-run     # never taps
 
 Why: tickets are NOT consumed when the game is force-stopped mid-session.
 The hard cap is enforced by core.ticket_guard.TicketGuard.start_bounded, which
@@ -20,7 +20,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from core.adb_controller import AdbController
 from core.config import load_config
@@ -38,7 +38,7 @@ def build():
     library = TemplateLibrary(config.resolve_path(config.get("vision.template_dir")),
                               defaults=config.section("vision"))
     engine = VisionEngine(library, defaults=config.section("vision"))
-    profile_path = config.resolve_path("assets/profiles/itel_p661n_1612x720.yaml")
+    profile_path = config.resolve_path("assets/profiles/reference_1612x720.yaml")
     profile = LayoutProfile.load(profile_path) if profile_path.exists() else LayoutProfile()
     detector = OrderDetector(engine, profile, config.section("vision"))
     return config, controller, capture, engine, detector

@@ -90,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     library = TemplateLibrary(config.resolve_path(config.get("vision.template_dir")),
                               defaults=config.section("vision"))
     engine = VisionEngine(library, defaults=config.section("vision"))
-    profile_path = Path("assets/profiles/itel_p661n_1612x720.yaml")
+    profile_path = Path("assets/profiles/reference_1612x720.yaml")
     profile = LayoutProfile.load(profile_path) if profile_path.exists() else LayoutProfile()
     detector = OrderDetector(engine, profile, config.section("vision"))
 

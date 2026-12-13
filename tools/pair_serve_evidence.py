@@ -219,7 +219,7 @@ def main() -> int:
     print(f"round      : {round_name}")
     print(f"frames     : {len(frames)}")
     print(f"serve items: {len(items)}  ({paired} with a before/after pair)")
-    print(f"labelled   : 0  (every item is 'unscored' until a human decides)")
+    print("labelled   : 0  (every item is 'unscored' until a human decides)")
     print(f"out        : {out}")
     if items and not frames:
         print("\nNOTE: no frames were supplied, so no item carries a frame pair.")
@@ -250,7 +250,7 @@ def main() -> int:
             print("  Fix: record a session so --frames provides per-tick frames")
             print("       (.venv/bin/python tools/record_session.py --fps 2), then re-run")
             print("       this tool with --frames. See docs/serve-annotation.md.")
-            print(f"  Wrote the file anyway so the gap is inspectable, but treat it as")
+            print("  Wrote the file anyway so the gap is inspectable, but treat it as")
             print("  ABSENT GROUND TRUTH, not as 52 annotations awaiting labels.")
     return 0
 

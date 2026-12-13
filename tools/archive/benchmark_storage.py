@@ -25,7 +25,6 @@ import collections
 import json
 import os
 import sqlite3
-import statistics
 import sys
 import threading
 import time
@@ -276,7 +275,6 @@ def run_writer(cls, path: Path, events: list[dict], **kw) -> dict:
     rchar0, wchar0 = proc_io()
     rss0, cpu0 = rss_kb(), cpu_seconds()
     latencies: list[float] = []
-    corpus_bytes = 0
     t_start = time.perf_counter()
     w = cls(path, **kw)
     for rec in events:

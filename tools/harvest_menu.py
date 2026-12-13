@@ -13,6 +13,7 @@ box) is written next to each template so nothing is untraceable.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -23,8 +24,11 @@ import numpy as np
 
 from core.screen_capture import decode_png, encode_png
 
-ROW1 = Path("/home/seaavey/.hermes/images/clip_20261122_000622_2.png")
-ROW2 = Path("/home/seaavey/.hermes/images/clip_20261122_000629_3.png")
+# Source screenshots are local, gitignored captures: pass them on the command
+# line (or set CAPTURE_DIR) instead of hardcoding a path.
+CAPTURE_DIR = Path(os.environ.get("CAPTURE_DIR", "."))
+ROW1 = CAPTURE_DIR / "clip_20261122_000622_2.png"
+ROW2 = CAPTURE_DIR / "clip_20261122_000629_3.png"
 
 # (template name, source image, illustration box (x1,y1,x2,y2), label from the menu)
 SPRITES = [

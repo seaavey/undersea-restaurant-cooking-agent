@@ -1,7 +1,7 @@
 """Bounded live test: press when a station countdown reaches ~3 seconds.
 
-    python tools/test_countdown_press.py --seconds 23 --dry-run
-    python tools/test_countdown_press.py --seconds 23
+    python tools/archive/test_countdown_press.py --seconds 23 --dry-run
+    python tools/archive/test_countdown_press.py --seconds 23
 
 What it does
 ------------
@@ -27,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from core.adb_controller import AdbController
 from core.config import load_config
@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     library = TemplateLibrary(config.resolve_path(config.get("vision.template_dir")),
                               defaults=config.section("vision"))
     engine = VisionEngine(library, defaults=config.section("vision"))
-    profile = LayoutProfile.load("assets/profiles/itel_p661n_1612x720.yaml")
+    profile = LayoutProfile.load("assets/profiles/reference_1612x720.yaml")
     detector = OrderDetector(engine, profile, config.section("vision"))
     guard = TicketGuard(adb=controller, logger=lambda m: print("  ", m, flush=True))
 

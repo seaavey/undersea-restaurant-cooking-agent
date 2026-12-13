@@ -26,7 +26,7 @@ import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import cv2
 import numpy as np
@@ -210,7 +210,7 @@ def main() -> int:
         "recording": str(recording),
         "frames_total": total,
         "frames_gameplay": len(gameplay),
-        "device_note": "itel P661N, 1612x720 landscape, offline capture",
+        "device_note": "reference Android device, 1612x720 landscape, offline capture",
         "thresholds": {"state_change_delta": STATE_CHANGE_DELTA, "stable_delta": STABLE_DELTA},
         "stations": [asdict(c) for c in cands],
         "state_evidence": "insufficient_evidence for every station: the recording contains "

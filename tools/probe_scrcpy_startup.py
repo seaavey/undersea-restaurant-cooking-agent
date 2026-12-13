@@ -22,11 +22,8 @@ from __future__ import annotations
 import argparse
 import os
 import subprocess
-import sys
 import tempfile
-import threading
 import time
-from pathlib import Path
 
 SERIAL_DEFAULT = "adb-10608373C6104128-BhnWQJ._adb-tls-connect._tcp"
 WIDTH, HEIGHT = 1612, 720

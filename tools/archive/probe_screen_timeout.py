@@ -19,7 +19,7 @@ prints the maximum inter-frame gap against the configured timeout, then checks t
 device power state at the end. It does not change any device setting: the point is to
 measure, not to fix by mutating the user's phone.
 
-Usage: .venv/bin/python tools/probe_screen_timeout.py --serial <serial> --seconds 90
+Usage: .venv/bin/python tools/archive/probe_screen_timeout.py --serial <serial> --seconds 90
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from core.screen_capture import ScrcpyStreamCapture  # noqa: E402

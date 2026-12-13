@@ -1,13 +1,13 @@
 """Real-device calibration from YOUR screenshots (no guessed UI knowledge).
 
-    python tools/calibrate_real.py --init              # one-off: bind daemon to device
-    python tools/calibrate_real.py --grab lobby.png    # harvest into logs/capture
-    python tools/calibrate_real.py --doctor            # profile/template coverage
-    python tools/calibrate_real.py --match <png>       # what does the current library see?
+    python tools/archive/calibrate_real.py --init              # one-off: bind daemon to device
+    python tools/archive/calibrate_real.py --grab lobby.png    # harvest into logs/capture
+    python tools/archive/calibrate_real.py --doctor            # profile/template coverage
+    python tools/archive/calibrate_real.py --match <png>       # what does the current library see?
 
 Hands-free grid calibration (tap cells on the device, bot records what changed):
 
-    python tools/calibrate_real.py --grid x y w h --cell 120 --name tapgrid_kitchen
+    python tools/archive/calibrate_real.py --grid x y w h --cell 120 --name tapgrid_kitchen
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import cv2
 import numpy as np
