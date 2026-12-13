@@ -1,4 +1,4 @@
-# Post-gameplay forensics — itel P661N, round of 2026-11-23 18:24:01 WIB
+# Post-gameplay forensics — reference Android device, round of 2026-11-23 18:24:01 WIB
 
 **Scope.** An offline audit of the first fully-autonomous ticketed round
 (`main.py play --live --yes --max-rounds 1 --round-seconds 480`). No new round

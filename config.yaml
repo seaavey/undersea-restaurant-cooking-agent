@@ -43,7 +43,7 @@ vision:
   template_dir: assets/templates
   # Point at the measured device profile; default.yaml is an empty placeholder,
   # and using it means full-frame ROIs (16 templates over 1612x720 = ~2 s/frame).
-  profile_path: assets/profiles/itel_p661n_1612x720.yaml
+  profile_path: assets/profiles/reference_1612x720.yaml
   search_outside_order_roi: false   # extra 3x-cost sweep; never matched anything real
   match_method: ccoeff_normed
   multiscale: [0.9, 1.0, 1.1]
@@ -76,10 +76,11 @@ capture:
 
   # scrcpy provider only. Never sends input (--no-control is always passed).
   #
-  # MEASURED on the itel P661N (2026-11-23): the device's MediaCodec encoder
-  # aligns surface width to a multiple of 16, so a 1612x720 display streams as
-  # **1600x720** at every --max-size. The provider reads the real geometry from
-  # ffmpeg and declares meta["display_size"], so taps are mapped, not assumed.
+  # MEASURED on the reference Android device (2026-11-23): the device's
+  # MediaCodec encoder aligns surface width to a multiple of 16, so a 1612x720
+  # display streams as **1600x720** at every --max-size. The provider reads the
+  # real geometry from ffmpeg and declares meta["display_size"], so taps are
+  # mapped, not assumed.
   # Do not "fix" the frame size to 1612 by hand: that shears every frame.
   scrcpy:
     # Device encoder rate. 30 is the value measured under quiet host conditions

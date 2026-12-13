@@ -35,7 +35,7 @@ taps and zero tickets spent:
      overlays), and per-digit correlation (`>= 0.70`), separate from the
      per-round `1` cost badge on `Mulai`.
    - Mark the three top-HUD `+` top-up buttons in
-     `assets/profiles/itel_p661n_1612x720.yaml` `forbidden`.
+     `assets/profiles/reference_1612x720.yaml` `forbidden`.
 
 2. **Navigation Fixes (`core/game_navigator.py`, `assets/templates/nav/`)**
    - `EVENT_MENU`: tap blue `▶` arrow via `tap_box` on `nav:event_resto`, with

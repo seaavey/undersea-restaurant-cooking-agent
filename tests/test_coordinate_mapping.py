@@ -163,7 +163,7 @@ def test_executor_refuses_when_the_frame_transform_cannot_be_proven():
 
 
 def test_executor_uses_frame_space_unchanged_when_no_display_size_is_declared():
-    """The calibrated itel path: frame pixels already are display pixels."""
+    """The calibrated reference path: frame pixels already are display pixels."""
     controller = RecordingController((1612, 720))
     frame = _frame(1612, 720)
     executor = _executor(controller, frame)

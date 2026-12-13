@@ -23,7 +23,7 @@ supports it.
 
 | Gate | Requirement | Result | Evidence |
 | --- | --- | --- | --- |
-| Device | itel P661N reachable | **PASS** | `adb devices -l` → `<serial> device usb:1-6 product:P661N-GL model:itel_P661N` |
+| Device | reference Android device reachable | **PASS** | `adb devices -l` → `<serial> device usb:1-6 product:reference device-GL model:reference Android device` |
 | Doctor | capture/recipes/JEV healthy | **PASS** | `main.py doctor` → `capture.usable: true`, `problems: []`, all 6 recipes `validated` |
 | Tests | suite green before spending | **PASS** | `516 passed, 28 skipped` |
 | Capture health | scrcpy stream delivers frames | **PASS** | 5 consecutive frames at 1600x720, mean 161.5–161.9 |

@@ -10,7 +10,7 @@ This page separates **research** from **executable gameplay knowledge**.
   [09-roadmap-and-gaps.md](09-roadmap-and-gaps.md).
 - Existing recipes: `assets/recipes/`, which must remain `validated: false`
   until a recorded end-to-end demonstration is verified.
-- Device reference: `assets/profiles/itel_p661n_1612x720.yaml`; the default
+- Device reference: `assets/profiles/reference_1612x720.yaml`; the default
   profile is deliberately uncalibrated.
 
 The YAML is **research-only** and must not be imported by the live planner to

@@ -8,7 +8,7 @@ advisor admission, held-out scale validation).
 **Status: NOT EXECUTED.** `adb devices` returned an empty list when this was
 written, so every item below is unrun. Do not quote any number from this file.
 
-Device: itel P661N, `10608373C6104128`, landscape 1612x720 at runtime. The
+Device: reference Android device, `10608373C6104128`, landscape 1612x720 at runtime. The
 scrcpy stream is 1600x720 because MediaCodec aligns the width to 16 — read the
 geometry from ffmpeg's stderr, never from `wm size`.
 

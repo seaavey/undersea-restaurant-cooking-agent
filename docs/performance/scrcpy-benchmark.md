@@ -4,7 +4,7 @@
 is measured and reproducible. The device-side numbers (capture latency,
 end-to-end gameplay response) are **NOT MEASURED in this run**: the phone was
 not attached to ADB when this document was written (`adb devices` returned an
-empty list, and no USB device matching the itel P661N appeared in the USB tree).
+empty list, and no USB device matching the reference Android device appeared in the USB tree).
 Every cell that depends on a live device is marked NOT MEASURED — never 0, never
 inherited from a previous session without saying so.
 
@@ -25,9 +25,9 @@ inherited from a previous session without saying so.
 | scrcpy             | 5.0.1                                        | `scrcpy --version`                         |
 | ffmpeg             | n9.0.2                                       | `ffmpeg -version`                          |
 | ADB                | 1.0.41 (37.0.0p1)                            | `adb version`                              |
-| Device             | itel P661N, **NOT ATTACHED during this run** | `adb devices` → empty                      |
+| Device             | reference Android device, **NOT ATTACHED during this run** | `adb devices` → empty                      |
 | Game scene         | **NOT MEASURED** (no device)                 | —                                          |
-| Capture resolution | 1612x720 landscape (calibrated profile)      | `assets/profiles/itel_p661n_1612x720.yaml` |
+| Capture resolution | 1612x720 landscape (calibrated profile)      | `assets/profiles/reference_1612x720.yaml` |
 
 ### Environment findings that changed the design
 

@@ -68,7 +68,7 @@ def test_detections_are_identical_at_one_thread_and_default(cv2mod):
     from core.layout_profile import LayoutProfile
     from core.order_detector import OrderDetector
 
-    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml")
+    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "reference_1612x720.yaml")
 
     def detect_with(threads):
         base = {"use_grayscale": True, "confidence_threshold": 0.78,

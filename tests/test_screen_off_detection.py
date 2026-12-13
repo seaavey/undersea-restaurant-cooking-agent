@@ -1,6 +1,6 @@
 """A sleeping display produces a valid, all-black frame. That must not pass silently.
 
-Measured on the itel P661N over USB:
+Measured on the reference Android device over USB:
 
     display asleep   screencap succeeds   mean 0.0    max 0     std 0.0
     display awake    screencap succeeds   mean 117.2  max 255   std 65.9

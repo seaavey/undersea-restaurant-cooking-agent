@@ -1,4 +1,4 @@
-# Live gameplay validation — itel P661N, 2026-11-23 18:24 WIB
+# Live gameplay validation — reference Android device, 2026-11-23 18:24 WIB
 
 **Verdict: the bot cooked and served a real round, autonomously, on a real
 ticket. Attempt 1 crashed after the tap and forfeited that round; attempt 2

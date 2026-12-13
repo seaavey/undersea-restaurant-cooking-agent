@@ -126,7 +126,7 @@ def test_action_executor_drag_uses_ready_sources_blocks_forbidden_and_returns_af
         def capture(self):
             return after_frame
 
-    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml")
+    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "reference_1612x720.yaml")
     ctrl = FakeCtrl()
     executor = ActionExecutor(
         ctrl,
@@ -418,7 +418,7 @@ def test_action_executor_runs_tap_sequence_and_blocks_forbidden_point_in_sequenc
         def tap(self, x, y):
             self.taps.append((x, y))
 
-    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml")
+    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "reference_1612x720.yaml")
     ctrl = SeqCtrl()
     logs = []
     ex = ActionExecutor(
@@ -549,7 +549,7 @@ def test_action_executor_forwards_same_point_delay_when_supported():
         def tap(self, x, y):
             pass
 
-    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml")
+    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "reference_1612x720.yaml")
     obs_seq = {
         "stations": [{
             "id": "soda",
@@ -730,7 +730,7 @@ def test_opening_prep_combines_real_empty_kitchen_into_one_interleaved_multiklik
         def tap(self, x, y):
             pass
 
-    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml")
+    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "reference_1612x720.yaml")
     ctrl = BurstCtrl()
     ex = ActionExecutor(
         ctrl,
@@ -811,7 +811,7 @@ def test_action_executor_serve_with_recreate_on_serve_blocks_forbidden_and_skips
         def tap(self, x, y):
             pass
 
-    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml")
+    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "reference_1612x720.yaml")
     logs = []
     ctrl = RecreateCtrl()
     ex = ActionExecutor(

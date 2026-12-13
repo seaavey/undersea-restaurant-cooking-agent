@@ -1,6 +1,6 @@
 """A card asking for the same dish several times must count all of them.
 
-Field report (itel P661N, 2026-11-23): a customer card showed FOUR burger icons
+Field report (reference Android device, 2026-11-23): a customer card showed FOUR burger icons
 and the agent served one. Two places inside `OrderDetector.detect()` dropped the
 duplicates - the group loop that skipped a dish already present, and the
 `OrderSlot` construction that built one item per detection with no quantity.

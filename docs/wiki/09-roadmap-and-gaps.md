@@ -10,7 +10,7 @@ until it is verified on real frames.
 - [ ] Per-station progress ROI as profile anchors `progress:<station>`.
 - [ ] `product:*` templates for finished items (and `product:burnt`).
 - [ ] Interaction anchors: ingredient shelf, assembly surface, plate/drop zone.
-- [ ] Write them into `assets/profiles/itel_p661n_1612x720.yaml`, then promote
+- [ ] Write them into `assets/profiles/reference_1612x720.yaml`, then promote
       to `assets/profiles/default.yaml` with `base_width: 1612`.
 
 Evidence available: `assets/reference/stations/*.png` (reference crops) and

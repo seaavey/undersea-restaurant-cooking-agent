@@ -62,7 +62,7 @@ def rig():
     library = TemplateLibrary(ROOT / "assets" / "templates",
                              {"use_grayscale": True, "confidence_threshold": 0.78})
     real = VisionEngine(library, {"use_grayscale": True, "confidence_threshold": 0.78})
-    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml")
+    profile = LayoutProfile.load(ROOT / "assets" / "profiles" / "reference_1612x720.yaml")
     frame_path = FIXTURES / "003.png"
     if not frame_path.exists():
         pytest.skip("real gameplay frame not captured")

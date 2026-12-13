@@ -1,4 +1,4 @@
-# LAYOUT PROFILE — PARTIALLY CALIBRATED FROM REAL FRAMES (itel P661N, 1612x720)
+# LAYOUT PROFILE — PARTIALLY CALIBRATED FROM REAL FRAMES (reference Android device, 1612x720)
 #
 # Provenance, not guesses:
 #   * base size + coordinates come from untouched `adb exec-out screencap`
@@ -12,7 +12,7 @@
 #   * station:* templates and their progress bars
 #   * interaction anchors (ingredient shelf, assembly, serve)
 # Until those exist the scheduler refuses to cook (no validated recipes).
-name: itel_p661n_1612x720
+name: reference_1612x720
 base_width: 1612
 base_height: 720
 orientation: landscape

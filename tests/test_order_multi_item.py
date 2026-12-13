@@ -81,7 +81,7 @@ REAL = Path(__file__).resolve().parents[1] / "assets" / "fixtures" / "real"
 def _real_detector():
     """Detector wired to the real templates/profile, or None if unavailable."""
     root = Path(__file__).resolve().parents[1]
-    profile_path = root / "assets" / "profiles" / "itel_p661n_1612x720.yaml"
+    profile_path = root / "assets" / "profiles" / "reference_1612x720.yaml"
     template_dir = root / "assets" / "templates"
     if not profile_path.exists() or not template_dir.exists():
         return None

@@ -41,7 +41,7 @@ Both causes were real bugs, not measurement noise:
    full frame.
 
 With `names=[]` returning nothing and the profile pointing at the measured
-`itel_p661n_1612x720.yaml`, detection went from **~1378 ms to ~127 ms** for the
+`reference_1612x720.yaml`, detection went from **~1378 ms to ~127 ms** for the
 same detections (verified unchanged on the 34-frame set: 17 customer slots with
 burger, fries-family and pizza identities). A constant-template NaN guard in
 `match_template` was also collapsed into the single threshold mask.

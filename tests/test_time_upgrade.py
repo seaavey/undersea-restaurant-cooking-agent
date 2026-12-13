@@ -1,6 +1,6 @@
 """Session-clock reading and Waktu level inference.
 
-Evidence pinned here (itel P661N, 2026-11-23):
+Evidence pinned here (reference Android device, 2026-11-23):
     * a real gameplay frame's clock badge shows "90" -- read by a human from a
       magnified crop, then matched at 0.943 confidence by this reader;
     * the Tingkatkan > Tingkatkan Kemampuan panel states the Waktu levels as

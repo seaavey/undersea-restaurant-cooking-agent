@@ -1,4 +1,4 @@
-# Passive device benchmark — itel P661N over ADB **wireless**
+# Passive device benchmark — reference Android device over ADB **wireless**
 
 Measured 2026-11-25, 12:5x–13:0x WIB. **Read-only: zero taps, zero gestures,
 zero tickets.** Every number below came from `tools/benchmark_capture.py` on
@@ -28,7 +28,7 @@ finding.
 
 | item            | value                                               | how                                       |
 | --------------- | --------------------------------------------------- | ----------------------------------------- |
-| model           | itel P661N (`P661N-GL`)                             | `getprop ro.product.model`                |
+| model           | reference Android device (`reference device-GL`)                             | `getprop ro.product.model`                |
 | serial          | `adb-10608373C6104128-BhnWQJ._adb-tls-connect._tcp` | `adb devices -l` (TLS wireless)           |
 | `wm size`       | 720x1612 portrait                                   | `adb shell wm size`                       |
 | density         | 320                                                 | `wm density`                              |

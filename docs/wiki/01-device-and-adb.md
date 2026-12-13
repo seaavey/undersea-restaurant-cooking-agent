@@ -4,7 +4,7 @@
 
 | Property             | Value                                        |
 | -------------------- | -------------------------------------------- |
-| Model                | itel P661N (Android 13)                      |
+| Model                | reference Android device (Android 13)                      |
 | Serial               | `10608373C6104128`                           |
 | `wm size`            | 720x1612 (portrait)                          |
 | Real screencap frame | **1612x720** (landscape) RGBA PNG            |

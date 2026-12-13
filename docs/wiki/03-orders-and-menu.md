@@ -17,7 +17,7 @@ Measured card geometry (frame 006, 1612x720):
 | left  | x 900..1010, y 75..330  | pizza @ (931,168,58,40) conf 0.858  | 55, "Tergesa 10%" |
 | right | x 1150..1250, y 90..330 | pizza @ (1175,168,58,40) conf 0.865 | 50                |
 
-Profile ROI `orders` in `assets/profiles/itel_p661n_1612x720.yaml` covers
+Profile ROI `orders` in `assets/profiles/reference_1612x720.yaml` covers
 `x 890..1260, y 60..340`, which contains both cards plus room for a third.
 
 ## Dish identities (six)

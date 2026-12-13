@@ -184,7 +184,7 @@ def test_scrcpy_command_is_read_only_headless_and_uses_a_stdout_pipe(monkeypatch
     assert "--no-window" in scrcpy_cmd
     assert "--max-size=1612" in scrcpy_cmd, "must not downscale the calibrated frame"
     assert "--max-fps=30" in scrcpy_cmd
-    # --- measured on scrcpy 5.0.1 + itel P661N (see build_command docstring) ---
+    # --- measured on scrcpy 5.0.1 + reference Android device (see build_command docstring) ---
     assert "-Verror" in scrcpy_cmd, (
         "without -Verror scrcpy writes '[server] INFO: ...' into the video "
         "stream; ffmpeg then fails with 'EBML header parsing failed'")

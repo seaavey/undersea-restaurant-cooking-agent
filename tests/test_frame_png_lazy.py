@@ -1,6 +1,6 @@
 """Streamed frames must not pay a PNG encode that nothing reads.
 
-Measured on the itel P661N at 1612x720 (`cv2.imencode('.png', ..., compression=1)`,
+Measured on the reference Android device at 1612x720 (`cv2.imencode('.png', ..., compression=1)`,
 12 repetitions): **p50 124.9 ms**. `ScrcpyStreamCapture.capture()` was doing that
 on every frame even though it already holds the decoded `bgr` array, and the two
 in-repo `.png` consumers (`main.py` overlay, round-end screenshot) are off the

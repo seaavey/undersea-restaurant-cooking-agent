@@ -120,7 +120,7 @@ def test_trimmed_scan_still_detects_real_order_icons():
     from core.screen_capture import decode_png
     from core.vision_engine import TemplateLibrary, VisionEngine
 
-    profile_path = ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml"
+    profile_path = ROOT / "assets" / "profiles" / "reference_1612x720.yaml"
     if not profile_path.exists():
         pytest.skip("calibrated profile missing")
     defaults = {"use_grayscale": True, "confidence_threshold": 0.78}

@@ -1,6 +1,6 @@
 """Real-frame regression for the GameNavigator's screen signals.
 
-Every asserted number was measured on saved frames of the itel P661N at
+Every asserted number was measured on saved frames of the reference Android device at
 1612x720 before it was written down. The point of the test is the *separation*:
 a screen class must clear its gate while every other class stays under it, so a
 threshold cannot be loosened later to rescue one screen without failing here.

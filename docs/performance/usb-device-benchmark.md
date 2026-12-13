@@ -1,4 +1,4 @@
-# Passive benchmark over USB — itel P661N, 2026-11-25
+# Passive benchmark over USB — reference Android device, 2026-11-25
 
 **Read-only: zero taps, zero gestures, zero tickets.** Companion to
 `wireless-device-benchmark.md`; same host, same tools, different transport.

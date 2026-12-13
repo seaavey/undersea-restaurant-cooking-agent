@@ -23,7 +23,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "assets" / "templates"
 FIXTURES = ROOT / "assets" / "fixtures" / "real"
-PROFILE = ROOT / "assets" / "profiles" / "itel_p661n_1612x720.yaml"
+PROFILE = ROOT / "assets" / "profiles" / "reference_1612x720.yaml"
 
 SMALL_SCALE = 0.75
 SECOND_SCALE = 0.9

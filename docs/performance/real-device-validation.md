@@ -1,4 +1,4 @@
-# Real-device validation — itel P661N, 2026-11-23
+# Real-device validation — reference Android device, 2026-11-23
 
 **Status: capture GO (measured). Gameplay NOT EXECUTED (authorization
 required).**
@@ -14,7 +14,7 @@ a different session.
 
 | Item                   | Value                                                     | How read                                      |
 | ---------------------- | --------------------------------------------------------- | --------------------------------------------- |
-| Device model           | itel P661N (`P661N-GL`)                                   | `adb shell getprop ro.product.model`          |
+| Device model           | reference Android device (`reference device-GL`)                                   | `adb shell getprop ro.product.model`          |
 | Android version        | 13 (SDK 33)                                               | `getprop ro.build.version.release` / `.sdk`   |
 | ADB serial             | `10608373C6104128`                                        | `adb devices -l` (not a secret; a USB serial) |
 | Transport              | USB, `usb:1-6`, transport_id 1                            | `adb devices -l`                              |
@@ -96,7 +96,7 @@ pre-fix set (5+6 runs) is retained for the geometry/PNG analysis below.
 
 ### C.3 The two bugs the device exposed (both were invisible offline)
 
-**Bug 1 — the stream is not the calibrated pixel grid.** The itel's MediaCodec
+**Bug 1 — the stream is not the calibrated pixel grid.** The reference device's MediaCodec
 encoder aligns surface width to a multiple of 16, so a 1612x720 display produces
 a **1600x720** stream at `--max-size` 1600, 1612, 2048 and with no `--max-size`
 at all (ffprobe: `width=1600 height=720`). Reshaping the bytes as 1612 wide
@@ -245,7 +245,7 @@ Every stated criterion is met with measured evidence:
 
 | Criterion                      | Required                | Measured                                                                      |
 | ------------------------------ | ----------------------- | ----------------------------------------------------------------------------- |
-| Physical device verified       | yes                     | itel P661N, Android 13, USB                                                   |
+| Physical device verified       | yes                     | reference Android device, Android 13, USB                                                   |
 | ≥5 valid runs per provider     | yes                     | 5 ADB raw + 5 scrcpy (plus 5+6 pre-fix)                                       |
 | scrcpy without hidden fallback | yes                     | `--no-control`, no fallback configured; provider name in every frame's `meta` |
 | c2d p95 improvement            | ≥20%                    | **−75.6%** (1000.8 → 243.9 ms)                                                |

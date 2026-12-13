@@ -1,6 +1,6 @@
 """The Mulai button's round cost is the authority on affordability.
 
-Real finding (itel P661N, 2026-11-23): on the Undersea entry page the top-right
+Real finding (reference Android device, 2026-11-23): on the Undersea entry page the top-right
 HUD balance read 43 while the digit drawn on the Mulai button read 1. The HUD is
 *not* the ticket count, so a gate that trusts it can authorise a tap against a
 number that has nothing to do with the round. These tests pin the button reader:
