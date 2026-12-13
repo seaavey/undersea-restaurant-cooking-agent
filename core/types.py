@@ -132,7 +132,7 @@ class FrameRecord:
     `bgr` carries the decoded array when the capture backend already had it (the
     raw-screencap path). Consumers that only need pixels should use `bgr` and
     skip re-decoding the PNG: the encode/decode round trip cost ~0.18 s per tick
-    on the itel P661N.
+    on the reference Android device.
 
     A backend that already holds pixels may leave `png` empty and encode lazily
     via `as_png()`. That matters: `cv2.imencode('.png', 1612x720, compression=1)`

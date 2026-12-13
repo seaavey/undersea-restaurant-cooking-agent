@@ -19,7 +19,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .screen_capture import image_size
 from .types import FrameRecord, wall
@@ -171,17 +171,6 @@ class Annotation:
 
     frame_index: int
     detections: list[dict[str, Any]] = field(default_factory=list)
-
-
-def save_annotations(path: str | Path, annotations: Iterable[Annotation]) -> None:
-    base = Path(path)
-    if base.is_dir() or base.suffix == "":
-        base.mkdir(parents=True, exist_ok=True)
-        base = base / "labels.jsonl"
-    with base.open("w", encoding="utf-8") as f:
-        for ann in annotations:
-            f.write(json.dumps({"frame_index": ann.frame_index,
-                                "detections": ann.detections}) + "\n")
 
 
 def load_annotations(path: str | Path) -> dict[int, list[dict[str, Any]]]:

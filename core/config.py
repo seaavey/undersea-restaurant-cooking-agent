@@ -41,7 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "confidence_threshold": 0.78,
         "order_confidence_threshold": 0.82,
         "template_dir": "assets/templates",
-        "profile_path": "assets/profiles/itel_p661n_1612x720.yaml",
+        "profile_path": "assets/profiles/reference_1612x720.yaml",
         "search_outside_order_roi": False,
         "match_method": "ccoeff_normed",
         "multiscale": [0.85, 0.92, 1.0, 1.08, 1.15],

@@ -181,7 +181,6 @@ def save(path: str | Path, annotations: Iterable[Annotation]) -> Path:
 # ------------------------------------------------------------------ evaluation
 #: The agent's verdict buckets, as they appear in `serve_verify` events.
 AGENT_CLAIMED_SUCCESS = "probable_success"
-AGENT_UNKNOWN = ("card_disappeared", "unchanged", "low_confidence", "none")
 
 
 def _agent_claim(event: Mapping[str, Any]) -> tuple[str, str]:

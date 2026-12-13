@@ -4,7 +4,7 @@ Every state is decided from a real screenshot, and every tap is issued at the
 centre of a *matched template box* whose geometry is then re-validated against
 the template's own calibration box -- never at a hand-guessed coordinate.
 
-Evidence behind each signal (measured on the itel P661N, 1612x720)
+Evidence behind each signal (measured on the reference Android device, 1612x720)
 ---------------------------------------------------------------
 ``nav:gameplay_clock``   session clock badge, top centre (661,3,52,52).
                          Gameplay frames of rec-20261122-124750 score
@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .geometry import CoordinateError, FrameMapper
-from .screen_capture import decode_png, diff_score, encode_png, frame_image
+from .screen_capture import diff_score, encode_png, frame_image
 from .types import Box, Point
 
 # --------------------------------------------------------------------- states
@@ -66,7 +66,6 @@ ORDER = [APP_CLOSED, APP_LAUNCHING, LOBBY, EVENT_MENU, UNDERSEA_RESTAURANT,
          ENTRY_SCREEN, GAMEPLAY_CONFIRMED]
 
 PACKAGE = "com.mobile.legends"
-LAUNCH_ACTIVITY = "com.moba.unityplugin.MobaGameUnityActivity"
 
 
 @dataclass

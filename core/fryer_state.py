@@ -55,7 +55,6 @@ FILLED_REFERENCE = {
 # (p95 3.7), filled baskets at 7.9-8.7 median (p95 8.84). 5.5 is the midpoint —
 # far above empty noise and far below any filled reading.
 FILL_DELTA = 5.5
-STATIC_DELTA = 1.0      # drift below this with food present == not changing
 
 
 @dataclass

@@ -41,17 +41,6 @@ def build_state_view(observation, session_remaining: float | None = None) -> dic
     }
 
 
-def describe_action(action) -> str:
-    if action is None:
-        return "-"
-    bits = [action.type]
-    for attr in ("station", "customer", "item"):
-        val = getattr(action, attr, None)
-        if val:
-            bits.append(str(val))
-    return " ".join(bits)
-
-
 def overlay_lines(observation, decision: dict[str, Any] | None = None) -> list[str]:
     lines = ["MLBB Cooking Agent — debug"]
     if observation is not None:

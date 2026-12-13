@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .action_journal import IRREVERSIBLE, ActionJournal, outcome_of
+from .action_journal import IRREVERSIBLE, ActionJournal
 
 
 @dataclass

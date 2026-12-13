@@ -41,9 +41,6 @@ ALLOWED_ACTIONS = {
     "REOBSERVE",
 }
 
-# Ambiguity classes worth an LLM round-trip. Everything else is deterministic.
-AMBIGUOUS = {"choose_serve_target", "choose_station", "order_priority", "recover"}
-
 ALLOWED_SCREEN_CLASSES = {
     "LOBBY",
     "POPUP",

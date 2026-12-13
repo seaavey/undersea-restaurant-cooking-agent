@@ -27,7 +27,6 @@ VALID_OPS = {
     "serve",         # serve the customer:               {"customer": "<id or any>"}
 }
 
-TERMINAL_OPS = {"serve"}
 CLICK_OPS = {"move", "select", "assign_station", "collect", "assemble", "serve"}
 
 
@@ -222,5 +221,5 @@ class RecipeBook:
                       notes="draft derived from recorded demonstration; validate before use")
 
 
-def build_burger_from_demo(**_: Any) -> Recipe:  # pragma: no cover - convenience hook
+def build_recipe(name: str = "burger", **_: Any) -> Recipe:  # pragma: no cover - convenience hook
     raise NotImplementedError("recipes must come from recorded gameplay, not from code")

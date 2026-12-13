@@ -26,7 +26,7 @@ Rounding
 Points map with `floor` on the origin and rounding on the extent, matching how
 `LayoutProfile.scaled_*` builds boxes, so a mapped point at the exact right/bottom
 edge stays inside the target pixel. The identity case (frame size == display
-size) returns the input unchanged; that is the calibrated itel P661N case and it
+size) returns the input unchanged; that is the calibrated reference Android device case and it
 must not acquire any rounding drift.
 """
 

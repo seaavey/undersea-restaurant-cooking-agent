@@ -48,10 +48,3 @@ class RateLimiter:
 
 def hash_bytes(data: bytes) -> str:
     return hashlib.blake2b(data, digest_size=8).hexdigest()
-
-
-def backoff_delays(base: float, attempts: int, cap: float = 5.0) -> list[float]:
-    out = []
-    for i in range(attempts):
-        out.append(min(cap, base * (2 ** i)))
-    return out

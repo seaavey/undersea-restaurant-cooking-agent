@@ -23,7 +23,6 @@ ORDER_PREFIX = "order:"
 STATION_PREFIX = "station:"
 INGREDIENT_PREFIX = "ingredient:"
 PRODUCT_PREFIX = "product:"
-MISC_PREFIX = "misc:"
 SHORTAGE_PREFIX = "shortage:"
 
 
@@ -204,8 +203,8 @@ class GameObservation:
 def aggregate_foods(foods: list[str]) -> list[OrderItem]:
     """Collapse a card's detected foods into one item per dish with a count.
 
-    One card can ask for the same dish more than once - a live frame on the itel
-    P661N showed four burger icons on a single card. Emitting four `OrderItem`s
+    One card can ask for the same dish more than once - a live frame on the reference device
+    reference device showed four burger icons on a single card. Emitting four `OrderItem`s
     made every consumer serve one and consider the rest unrequested, so the
     duplicate count is carried in `quantity` instead.
     """

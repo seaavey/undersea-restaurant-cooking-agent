@@ -11,9 +11,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-PROVENANCE = {"local_screenshot", "guide", "unknown"}
-
-
 @dataclass(frozen=True)
 class ObservedField:
     """A value with confidence and evidence provenance."""

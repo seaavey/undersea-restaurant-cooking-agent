@@ -34,7 +34,6 @@ from .types import Box, Point
 DEFAULT_BUTTON = Box(1257, 602, 276, 92)      # measured on the lobby screenshot
 HUD_BASE_SIZE = (1612, 720)
 HUD_ICON_SEARCH = Box(1320, 0, 90, 70)
-HUD_ICON_BOX = Box(1338, 10, 42, 46)
 HUD_DIGITS_BOX = Box(1378, 20, 67, 26)
 HUD_ICON_THRESHOLD = 0.85
 HUD_ICON_MIN_BRIGHTNESS = 75.0

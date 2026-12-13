@@ -48,7 +48,7 @@ from core.presentation import overlay_lines
 from core.recipe_engine import RecipeBook
 from core.recorder import Recorder, prune_recordings
 from core.round_clock import RoundClock
-from core.screen_capture import AdbCapture, build_capture, frame_image
+from core.screen_capture import build_capture, frame_image
 from core.shop_state import ShopState
 from core.state_machine import CookingAgent, State
 from core.ticket_guard import TicketGuard
@@ -455,7 +455,7 @@ class Runner:
             # display detail.
             print(f"preview unavailable ({str(exc).splitlines()[0][:80]}…)")
             print("running headless. To watch, mirror the phone separately:")
-            print(f"  scrcpy --no-audio --max-fps 30")
+            print("  scrcpy --no-audio --max-fps 30")
             return self._run_headless(duration)
         self.agent.start()
         deadline = time.monotonic() + duration
@@ -804,7 +804,6 @@ def _journal_gate(config, dry_run: bool) -> int | None:
 def cmd_play(config, args, logger) -> int:
     """Orchestrate navigation -> ticket check -> round -> Tagihan confirm -> repeat."""
     from core.game_navigator import build_navigator
-    from core.screen_capture import decode_png
     from core.session_orchestrator import SessionOrchestrator
 
     dry_run = bool(getattr(args, "dry_run", False)) or (

@@ -79,7 +79,7 @@ class StaleFrameError(CaptureError):
 class ScreenOffError(CaptureError):
     """The device display is off/locked, so the pixels carry no information.
 
-    Measured on the itel P661N: with the display asleep, `screencap` still succeeds and
+    Measured on the reference Android device: with the display asleep, `screencap` still succeeds and
     returns a full-size array, but every pixel is 0 (mean 0.0, max 0, std 0.0) against
     mean 117 / max 255 / std 66 awake. So a sleeping screen is not a capture error the
     transport reports — it is a perfectly valid black frame.
@@ -122,7 +122,7 @@ def raise_if_blank(bgr, source: str = "capture") -> None:
         raise ScreenOffError(
             f"{source} returned an all-black frame (max pixel <= "
             f"{BLANK_FRAME_MAX_PIXEL}); the device display is probably off or locked. "
-            "Measured on the itel P661N: a sleeping display still produces a full-size "
+            "Measured on the reference Android device: a sleeping display still produces a full-size "
             "screencap whose pixels are all 0, so nothing errors and detection simply "
             "finds nothing. Keep the screen awake (raise screen_off_timeout or set "
             "stay_on_while_plugged_in) before acting."
@@ -444,7 +444,7 @@ class ScrcpyStreamCapture:
                     └─→ reader thread → LatestFrameBuffer (capacity 1)
 
     A **FIFO**, not stdout, and `-Verror` is not optional. Measured on scrcpy
-    5.0.1 against the itel P661N (see `build_command` for the full matrix):
+    5.0.1 against the reference Android device (see `build_command` for the full matrix):
 
     * `--record=-` emits only the version banner / log text, never video;
     * `--record=/dev/stdout` emits video but scrcpy injects its `[server] INFO`
@@ -501,7 +501,7 @@ class ScrcpyStreamCapture:
         self._ffmpeg_stderr_log = ""
         self._ffmpeg_geometry_ready = threading.Event()
         #: (width, height) ffmpeg actually decodes, which may differ from the
-        #: calibrated size (the itel encoder emits 1600x720 for a 1612 display).
+        #: calibrated size (the reference encoder emits 1600x720 for a 1612 display).
         self.decoded_size: tuple[int, int] = (self.width, self.height)
         self._process: subprocess.Popen[bytes] | None = None
         self._ffmpeg: subprocess.Popen[bytes] | None = None
@@ -525,7 +525,7 @@ class ScrcpyStreamCapture:
         `--no-window`; both are spelled out so intent survives an scrcpy change.
 
         **`-Verror` is mandatory, and `--record=-` must NOT be used.**
-        Measured on scrcpy 5.0.1 against the itel P661N:
+        Measured on scrcpy 5.0.1 against the reference Android device:
 
         * `--record=-` writes the log lines (`[server] INFO: Device: ...`,
           `Recording started to matroska file: -`) to **stdout** and no video at
@@ -728,7 +728,7 @@ class ScrcpyStreamCapture:
             self.buffer.close()
             return
         # The decoded frame size is NOT the calibrated size, and must never be
-        # assumed. Measured on the itel P661N: the device's MediaCodec encoder
+        # assumed. Measured on the reference Android device: the device's MediaCodec encoder
         # aligns the surface width to a multiple of 16, so a 1612x720 display
         # produces a **1600x720** stream at every --max-size (1600, 1612, 2048)
         # and with no --max-size at all. Reshaping those bytes as 1612 wide gave
@@ -807,7 +807,6 @@ class ScrcpyStreamCapture:
 
     # --------------------------------------------------------------- read
     def capture(self) -> FrameRecord:
-        import cv2
 
         started = time.monotonic()
         frame = self.buffer.latest(after_sequence=self._last_sequence,
@@ -855,7 +854,7 @@ class ScrcpyStreamCapture:
         }
         if (w, h) != (self.width, self.height):
             # The stream is a DIFFERENT pixel grid from the calibrated profile.
-            # Measured fact, not an error: the itel encoder emits 1600x720 for a
+            # Measured fact, not an error: the reference encoder emits 1600x720 for a
             # 1612x720 display. Declaring `display_size` makes every tap go
             # through FrameMapper, which maps this frame's pixels onto the
             # display AND refuses when the transform cannot be proven (aspect
@@ -1129,48 +1128,6 @@ class FallbackCapture:
         self.stop()
 
 
-class ScrcpyScrollCapture:
-    """Grabs the scrcpy window via grim/maim when scrcpy is already running.
-
-    This is a preview convenience only: it depends on a Wayland screenshot
-    tool and a window title match, so ADB stays the authoritative backend.
-    """
-
-    name = "scrcpy"
-
-    def __init__(self, window_title: str = "scrcpy", tool: str | None = None):
-        self.window_title = window_title
-        self.tool = tool or next((t for t in ("grim", "maim") if shutil.which(t)), "")
-
-    def available(self) -> bool:
-        return bool(self.tool)
-
-    def capture(self) -> FrameRecord:
-        if not self.tool:
-            raise RuntimeError("no grim/maim found; install grim for scrcpy-window capture")
-        if self.tool == "grim":
-            png = self._grim_window()
-        else:
-            png = self._maim_window()
-        w, h = image_size(png)
-        return FrameRecord(png=png, timestamp=wall(), width=w, height=h, source="scrcpy")
-
-    def _grim_window(self) -> bytes:
-        # `grim -g "$(swaymsg -t get_tree ...)"` is fragile; use slurp-free full capture.
-        proc = subprocess.run([self.tool, "-t", "png", "-"], stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=5, check=False)
-        if proc.returncode != 0 or not proc.stdout:
-            raise RuntimeError(f"grim failed: {proc.stderr.decode('utf-8', 'replace')[:200]}")
-        return proc.stdout
-
-    def _maim_window(self) -> bytes:
-        proc = subprocess.run([self.tool, "-i", self.window_title, "-s"], stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=5, check=False)
-        if proc.returncode != 0 or not proc.stdout:
-            raise RuntimeError(f"maim failed: {proc.stderr.decode('utf-8', 'replace')[:200]}")
-        return proc.stdout
-
-
 class StaticCapture:
     """Replays a fixed sequence of PNGs. Used by tests and replay_session."""
 
@@ -1273,25 +1230,12 @@ def _profile_size(config) -> tuple[int, int]:
     return (int(profile.base_width or 0), int(profile.base_height or 0))
 
 
-def crop_png(png: bytes, box) -> bytes:
-    """Crop a PNG to `box` (Box or dict). Handy for template harvesting."""
-    import cv2
-
-    img = decode_png(png)
-    b = box
-    x, y, w, h = (b.x, b.y, b.w, b.h) if hasattr(b, "x") else (b["x"], b["y"], b["w"], b["h"])
-    h_img, w_img = img.shape[:2]
-    x = max(0, min(x, w_img)); y = max(0, min(y, h_img))
-    w = max(1, min(w, w_img - x)); h = max(1, min(h, h_img - y))
-    return encode_png(img[y:y + h, x:x + w])
-
-
 def diff_score(png_a, png_b) -> float:
     """Mean absolute difference in 0-255 space, on a downscaled grayscale pair.
 
     Accepts raw BGR arrays as well as PNG bytes: a FrameRecord already carries
     its decoded pixels, and re-decoding both sides costs ~0.1 s per comparison
-    on the itel P661N. Shapes must agree for a comparison to mean anything; a
+    on the reference Android device. Shapes must agree for a comparison to mean anything; a
     mismatch returns 255.0 (the maximum) rather than a low number, because
     "cannot compare" must never read as "screen unchanged".
 

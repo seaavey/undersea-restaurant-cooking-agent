@@ -28,27 +28,6 @@ from typing import Any
 from .order_detector import GameObservation, OrderSlot, StationSlot, canonical_item
 from .recipe_engine import Recipe, RecipeBook
 
-ACTION_TYPES = {
-    "COLLECT_READY_ITEM",
-    "START_COOKING",
-    "ASSEMBLE_ORDER",
-    "SERVE_CUSTOMER",
-    "SELECT_INGREDIENT",
-    "WAIT",
-    "REOBSERVE",
-}
-
-REASON_CODES = {
-    "burn_prevention": 1,
-    "serve_ready": 2,
-    "deadline_rescue": 3,
-    "opening_prep": 3,
-    "idle_station": 4,
-    "anticipate": 5,
-    "dedupe": 6,
-    "no_action": 6,
-}
-
 # Only these states may receive a new cooking action.
 USABLE_STATION_STATES = {"idle"}
 

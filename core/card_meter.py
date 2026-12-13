@@ -129,7 +129,3 @@ def _close_gaps(rows: np.ndarray, max_gap: int = 3) -> np.ndarray:
         if 1 < b - a <= max_gap + 1:
             out[a:b] = True
     return out
-
-
-def read_all_meters(img: np.ndarray, boxes: dict[str, Box]) -> dict[str, MeterReading]:
-    return {name: read_vertical_meter(img, box) for name, box in boxes.items()}

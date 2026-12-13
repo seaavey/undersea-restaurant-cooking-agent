@@ -117,20 +117,3 @@ class LayoutProfile:
         p = Path(path)
         data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
         return cls.from_dict(data)
-
-
-def normalize_frame(png_provider, profile: LayoutProfile, target: tuple[int, int]) -> Any:
-    """Rotate a screenshot so it matches the profile orientation when needed.
-
-    `png_provider` is a FrameRecord; returns a BGR ndarray cropped/rotated to
-    the profile's orientation. Uses cv2 lazily.
-    """
-    import cv2
-
-    from .screen_capture import decode_png
-
-    img = decode_png(png_provider.png)
-    h, w = img.shape[:2]
-    if profile.needs_rotation(w, h):
-        img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
-    return img

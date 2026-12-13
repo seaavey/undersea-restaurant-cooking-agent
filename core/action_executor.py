@@ -15,7 +15,7 @@ from __future__ import annotations
 import inspect
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 
 from .cooking_scheduler import Action
 from .geometry import CoordinateError, FrameMapper
@@ -48,11 +48,6 @@ def _segment_intersects_box(start: Point, end: Point, box: Box) -> bool:
         if t_min >= t_max:
             return False
     return True
-
-
-class AnyPoint(Protocol):
-    x: int
-    y: int
 
 
 @dataclass
@@ -192,7 +187,7 @@ class ActionExecutor:
 
         1. No frame (caller did not supply one): ask the controller, exactly as
            before. Its answer is the device's own coordinate space.
-        2. Frame in device space (the calibrated itel case): `width`/`height` come
+        2. Frame in device space (the calibrated reference case): `width`/`height` come
            from the frame and no mapping is applied, so no rounding can drift.
         3. Frame in a *different* space (`meta["display_size"]` declared by a
            backend that downscaled): a `FrameMapper` is returned and every point
